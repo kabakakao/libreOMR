@@ -269,6 +269,95 @@ fn bracket_groups_and_lyrics_are_not_inferred_from_text_or_spacing_alone() {
     );
 }
 
+fn orchestral_layout(systems: usize, connector: u32) -> (image::GrayImage, Score) {
+    let mut score = Score::default();
+    let mut image =
+        image::GrayImage::from_pixel(400, (systems * 17 * 160 + 100) as u32, image::Luma([255]));
+    for system in 0..systems {
+        let first = system * 17;
+        for row in 0..17 {
+            score
+                .staves
+                .push(staff(30.0 + (first + row) as f32 * 160.0, Clef::Treble));
+        }
+        // Separate brackets for the soloist and each instrument family.
+        let mut row = first;
+        for count in [1, 2, 2, 2, 2, 4, 4] {
+            let top = score.staves[row].lines[0] as u32;
+            let bottom = score.staves[row + count - 1].lines[4] as u32;
+            for y in top..=bottom {
+                image.put_pixel(20, y, image::Luma([0]));
+            }
+            row += count;
+        }
+        // A shared barline connects all instrument families in this system.
+        let top = score.staves[first].lines[0] as u32;
+        let bottom = score.staves[first + 16].lines[4] as u32;
+        for y in top..=bottom {
+            image.put_pixel(connector, y, image::Luma([0]));
+        }
+    }
+    (image, score)
+}
+
+#[test]
+fn instrument_family_brackets_do_not_restart_parts_within_a_system() {
+    // The opening barline can sit more than one staff space inside the detected
+    // left edge, because that edge includes the thick group bracket.
+    for connector in [33, 180, 300] {
+        let (image, mut score) = orchestral_layout(1, connector);
+        score_structure::assign_parts(&image, &mut score);
+        assert_eq!(score.staff_assignments.len(), 17);
+        for (part, assignment) in score.staff_assignments.iter().enumerate() {
+            assert_eq!(assignment.part, part, "connector at {connector}");
+            assert_eq!(assignment.system, 0, "connector at {connector}");
+        }
+    }
+}
+
+#[test]
+fn orchestral_parts_continue_after_a_real_system_break() {
+    let (image, mut score) = orchestral_layout(2, 180);
+    score_structure::assign_parts(&image, &mut score);
+    assert_eq!(score.staff_assignments.len(), 34);
+    for (row, assignment) in score.staff_assignments.iter().enumerate() {
+        assert_eq!(assignment.part, row % 17);
+        assert_eq!(assignment.system, row / 17);
+    }
+}
+
+#[test]
+fn aligned_barlines_and_a_stem_between_systems_do_not_join_them() {
+    let mut score = score();
+    let mut image = image::GrayImage::from_pixel(400, 700, image::Luma([255]));
+    for staff in &score.staves {
+        for y in staff.lines[0] as u32..=staff.lines[4] as u32 {
+            image.put_pixel(180, y, image::Luma([0]));
+        }
+    }
+    score_structure::assign_parts(&image, &mut score);
+    assert!(score.staff_assignments.is_empty());
+
+    for (top, bottom) in [(30, 230), (350, 550)] {
+        for y in top..=bottom {
+            image.put_pixel(20, y, image::Luma([0]));
+        }
+    }
+    // A vertical mark in the gap must also span both staves to be a connector.
+    for y in 230..=350 {
+        image.put_pixel(150, y, image::Luma([0]));
+    }
+    score_structure::assign_parts(&image, &mut score);
+    assert_eq!(
+        score
+            .staff_assignments
+            .iter()
+            .map(|a| a.part)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 0, 1]
+    );
+}
+
 #[test]
 fn positioned_text_produces_verses_and_syllables_without_consuming_hyphens() {
     let mut score = score();

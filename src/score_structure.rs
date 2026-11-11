@@ -81,19 +81,30 @@ pub fn assign_parts(image: &GrayImage, score: &mut Score) {
         if (a.left - b.left).abs() > gap * 2.0 {
             return false;
         }
-        let top = a.lines[4].ceil().max(0.0) as u32;
-        let bottom = b.lines[0].floor().min(image.height() as f32 - 1.0) as u32;
-        if bottom <= top {
+        let top = a.lines[0].ceil().max(0.0) as u32;
+        let upper_bottom = a.lines[4].floor().max(0.0) as u32;
+        let lower_top = b.lines[0].ceil().min(image.height() as f32 - 1.0) as u32;
+        let bottom = b.lines[4].floor().min(image.height() as f32 - 1.0) as u32;
+        if upper_bottom < top || lower_top <= upper_bottom || bottom < lower_top {
             return false;
         }
-        ((a.left - gap * 1.5).max(0.0) as u32
-            ..=(a.left + gap).min(image.width() as f32 - 1.0) as u32)
+        let vertical_stroke = |x, top, bottom| {
+            (top..=bottom)
+                .filter(|&y| image.get_pixel(x, y)[0] < 170)
+                .count() as f32
+                / (bottom - top + 1) as f32
+                > 0.85
+        };
+        // Family brackets can end inside a single orchestral system. Look for
+        // shared barlines across the staff width as well as the left bracket;
+        // the detected left edge may itself include a protruding group bracket.
+        ((a.left.min(b.left) - gap * 1.5).max(0.0) as u32
+            ..=a.right.min(b.right).min(image.width() as f32 - 1.0) as u32)
             .any(|x| {
-                (top..=bottom)
-                    .filter(|&y| image.get_pixel(x, y)[0] < 170)
-                    .count() as f32
-                    / (bottom - top + 1) as f32
-                    > 0.85
+                vertical_stroke(x, upper_bottom, lower_top)
+                    // A stem or other mark in the gap alone is not enough.
+                    && vertical_stroke(x, top, upper_bottom)
+                    && vertical_stroke(x, lower_top, bottom)
             })
     };
     let mut groups: Vec<Vec<usize>> = Vec::new();

@@ -16,7 +16,8 @@ templates. Results require musical review and correction.
 
 - Import PDF, PNG, JPEG, TIFF and BMP, including multipage PDFs and TIFFs.
 - Recognize and edit notes, rests, clefs, accidentals and time signatures.
-- Group bracketed systems into separate parts continuing across pages.
+- Group systems connected by brackets or shared barlines into separate parts
+  continuing across pages, including systems with brackets for instrument groups.
 - Optionally recognize lyrics from typeset PDFs and scans using bundled offline Rust OCR.
   Edit verses and syllables above or below staves, and include them in the
   preview, saved projects and MusicXML export.
@@ -312,9 +313,11 @@ libreOMR is primarily suitable for trying the workflow on clear, printed
 single-part scores. Skewed or damaged scans, dense beaming, unfamiliar fonts
 and overlapping symbols can cause missing or incorrect proposals.
 
-Bracketed systems can be proposed as parallel parts, with editable part
-assignments and names. Unassigned staves retain the continuous single-part
-workflow. Full reconstruction of independent voices sharing a staff, complex
+Systems connected by brackets or shared barlines can be proposed as parallel
+parts, with editable part assignments and names. Brackets for instrument groups
+within a connected system do not restart the part numbering.
+Unassigned staves retain the continuous single-part workflow.
+Full reconstruction of independent voices sharing a staff, complex
 orchestral grouping and instrument transposition are not implemented. Lyric
 recognition currently uses an existing PDF text layer; text OCR for scanned
 PDFs and image files is not implemented. Syllable alignment needs review,
