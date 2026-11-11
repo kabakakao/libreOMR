@@ -23,9 +23,9 @@ use libreomr::{
     i18n,
     image_import::decode_image,
     model::{
-        Articulation, Barline, BarlineKind, Clef, Duration, Dynamic, DynamicKind, KeyChange,
-        KeySignature, ProjectDocument, ProjectPage, RepeatMark, RepeatMarkKind, Score, Span,
-        SpanKind, Staff, TimeChange, TimeSignature, Tuplet,
+        Articulation, Barline, BarlineKind, BeamState, Clef, Duration, Dynamic, DynamicKind,
+        KeyChange, KeySignature, ProjectDocument, ProjectPage, RepeatMark, RepeatMarkKind, Score,
+        Span, SpanKind, Staff, TimeChange, TimeSignature, Tuplet,
     },
     musicxml, recognition,
 };
@@ -4735,6 +4735,17 @@ impl App {
                     }
                 });
             changed |= Self::dot_editor(ui, &mut note.dots);
+            ui.add_enabled_ui(note.duration.flag_count() > 0, |ui| {
+                Self::inspector_combo(ui, i18n::tr("Beaming"))
+                    .selected_text(note.beam.label())
+                    .show_ui(ui, |ui| {
+                        for state in BeamState::ALL {
+                            changed |= ui.selectable_value(&mut note.beam, state, state.label()).changed();
+                        }
+                    }).response.on_hover_text(i18n::tr(
+                        "Within one voice: beam start, optional beam middle, beam end. Available for eighth notes and shorter.",
+                    ));
+            });
             let options = usize::from(note.tuplet_ratio().is_some())
                 + usize::from(note.grace)
                 + usize::from(note.small)

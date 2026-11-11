@@ -4,6 +4,7 @@ use super::*;
 pub(super) enum BatchEdit {
     Voice(u8),
     Duration(Duration),
+    Beam(BeamState),
     Dots(u8),
     Tuplet(Option<Tuplet>),
     Confirmed(bool),
@@ -83,6 +84,10 @@ impl App {
                     match edit {
                         BatchEdit::Voice(value) => note.voice = value,
                         BatchEdit::Duration(value) => note.duration = value,
+                        BatchEdit::Beam(value) if note.duration.flag_count() > 0 => {
+                            note.beam = value
+                        }
+                        BatchEdit::Beam(_) => {}
                         BatchEdit::Dots(value) => note.dots = value,
                         BatchEdit::Tuplet(value) => {
                             note.tuplet = value;
@@ -308,6 +313,20 @@ impl App {
         if !notes.is_empty() {
             ui.separator();
             ui.label(i18n::tr("For selected notes"));
+            let beamable: Vec<_> = notes
+                .iter()
+                .filter(|note| note.duration.flag_count() > 0)
+                .collect();
+            if !beamable.is_empty()
+                && let Some(value) = choice(
+                    ui,
+                    i18n::tr("Beaming"),
+                    common(beamable.iter().map(|note| note.beam)),
+                    BeamState::ALL.map(|state| (state, state.label().into())),
+                )
+            {
+                self.apply_batch_edit(BatchEdit::Beam(value));
+            }
             if let Some(value) = checkbox(
                 ui,
                 i18n::tr("Small noteheads"),
@@ -366,6 +385,26 @@ mod tests {
         app.page.score.add_rest(250.0, y, Duration::Eighth);
         app.page.score.add_note(300.0, y);
         app
+    }
+
+    #[test]
+    fn beam_edits_skip_rests_and_long_notes_and_support_undo() {
+        let mut app = app();
+        app.page.score.notes[0].duration = Duration::Eighth;
+        app.select_with_modifiers(Some(Object::Note(0)), egui::Modifiers::NONE);
+        app.select_with_modifiers(Some(Object::Note(1)), egui::Modifiers::CTRL);
+        app.select_with_modifiers(Some(Object::Rest(0)), egui::Modifiers::CTRL);
+        let before = serde_json::to_value(&app.page.score).unwrap();
+        app.apply_batch_edit(BatchEdit::Beam(BeamState::Begin));
+        assert_eq!(app.page.score.notes[0].beam, BeamState::Begin);
+        assert_eq!(app.page.score.notes[1].beam, BeamState::Single);
+        assert_eq!(app.page.undo.len(), 1);
+        app.apply_batch_edit(BatchEdit::Beam(BeamState::Begin));
+        assert_eq!(app.page.undo.len(), 1);
+        app.undo();
+        assert_eq!(serde_json::to_value(&app.page.score).unwrap(), before);
+        app.redo();
+        assert_eq!(app.page.score.notes[0].beam, BeamState::Begin);
     }
 
     #[test]

@@ -174,7 +174,12 @@ buttons and the percentage control help you navigate the score image.
 
 Select an object in the scan, object list or preview. The **Correction** panel
 on the right lets you edit its properties, such as pitch, accidental, note value,
-dots or articulation. The object preview shows the selected symbol; the notation
+dots or articulation. **Beaming** offers **Single note**, **Beam start**,
+**Beam middle** and **Beam end** for eighth notes and shorter. Set a start and
+end within one voice, with any middle notes between them. Recognized beam groups
+appear in the preview and MusicXML export, including secondary beams and hooks
+for mixed note values. Incomplete groups display as individual notes.
+The object preview shows the selected symbol; the notation
 preview below shows the current staff. In **Details**, expand **Object properties**,
 **Lyrics**, **Staff information** or **Part assignment** to work on one area at a
 time. Selecting an object opens its properties automatically. The **Objects**
@@ -189,7 +194,7 @@ are available under **Staff information**. You can undo and redo changes.
 Use **Ctrl-click** (**Cmd-click** on macOS) to add or remove notes and rests
 from the selection. **Shift-click** selects a range in the scan, preview or
 object list. Shared edits include voice, duration, dots, tuplets and review
-status; notes also support shared notehead size, grace status and articulation.
+status; notes also support shared beaming, notehead size, grace status and articulation.
 Mixed values stay unchanged until explicitly edited. Each shared edit, including
 deletion, can be undone in one step.
 
@@ -199,6 +204,8 @@ preceding rests for later entries. In polyphonic measures, odd voices have
 upward stems and even voices downward stems, with rests offset accordingly.
 Notes sharing a head can be selected by their individual stems. Small noteheads
 change size independently of voice; grace notes do not add measure duration.
+Simultaneous notes of the same value in one voice share a stem and, where
+applicable, a flag, including unbeamed chords. Each head remains selectable.
 Rest tuplets support **Triplet 3:2**, **Septuplet 7:4** and custom ratios.
 Multimeasure rests retain their duration during shared duration/dot/tuplet edits.
 
@@ -323,7 +330,7 @@ recognition currently uses an existing PDF text layer; text OCR for scanned
 PDFs and image files is not implemented. Syllable alignment needs review,
 especially when notes are missing or words continue across systems.
 The preview shows the edited recognition
-state; beaming and page layout are not reconstructed faithfully. Error-free
+state, including editable beam groups; original page layout is not reconstructed faithfully. Error-free
 transcription of arbitrary scores is not currently achieved.
 
 ## License

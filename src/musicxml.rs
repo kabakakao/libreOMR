@@ -434,6 +434,7 @@ fn write_bar(xml: &mut Xml, kind: BarlineKind, left: bool, endings: &[&RepeatMar
     xml.end("barline");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_note(
     xml: &mut Xml,
     note: &Note,
@@ -442,6 +443,7 @@ fn write_note(
     divisions: u128,
     lyrics: &[&crate::model::Lyric],
     polyphonic: bool,
+    beams: &[&str],
 ) {
     xml.start("note", &[]);
     if note.grace {
@@ -501,6 +503,13 @@ fn write_note(
                 "up"
             },
         );
+    }
+    if !chord {
+        for (level, value) in beams.iter().enumerate() {
+            xml.start("beam", &[("number", &(level + 1).to_string())]);
+            xml.content(value);
+            xml.end("beam");
+        }
     }
     if note.articulation != Articulation::None
         || marks
@@ -886,6 +895,7 @@ fn export_ordered(
     xml.start("identification", &[]);
     xml.start("encoding", &[]);
     xml.text("software", "libreOMR");
+    xml.empty("supports", &[("element", "beam"), ("type", "yes")]);
     xml.end("encoding");
     xml.end("identification");
     let mut parts: std::collections::BTreeMap<usize, (String, Vec<usize>)> = Default::default();
@@ -959,6 +969,17 @@ fn export_ordered(
         for &staff_index in staff_order {
             new_page |= page_starts.contains(&staff_index);
             let staff = &score.staves[staff_index];
+            let mut beams = std::collections::HashMap::new();
+            for group in crate::beams::groups(score, staff_index) {
+                for (chord, heads) in group.chords.iter().enumerate() {
+                    let values: Vec<_> = (1..=score.notes[heads[0]].duration.flag_count())
+                        .map(|level| group.value(score, chord, level))
+                        .collect();
+                    for &index in heads {
+                        beams.insert(index, values.clone());
+                    }
+                }
+            }
             let mut items: Vec<_> = score
                 .notes
                 .iter()
@@ -1445,6 +1466,7 @@ fn export_ordered(
                                                 .rests
                                                 .iter()
                                                 .any(|r| r.staff == staff_index && r.voice > 1),
+                                        beams.get(&index).map_or(&[], Vec::as_slice),
                                     );
                                     if !chord {
                                         elapsed += note_duration(note, divisions);

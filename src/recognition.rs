@@ -3,8 +3,8 @@ use imageproc::contrast::{ThresholdType, threshold};
 use std::collections::HashMap;
 
 use crate::model::{
-    Articulation, Barline, BarlineKind, Clef, Duration, Note, Rest, Score, Staff, StaffHeader,
-    SymbolBounds,
+    Articulation, Barline, BarlineKind, BeamState, Clef, Duration, Note, Rest, Score, Staff,
+    StaffHeader, SymbolBounds,
 };
 
 pub fn straighten(image: GrayImage) -> GrayImage {
@@ -404,6 +404,7 @@ pub fn recognize_with_progress(
     crate::symbols::recognize_articulations(&binary, &mut score);
     report(11, "Detect slurs, ties and dynamic wedges", None);
     crate::score_structure::assign_parts(&binary, &mut score);
+    assign_beams(&binary, &mut score);
     score.spans = crate::spans::recognize(&binary, &score);
     score.recompute_accidentals();
     report(12, "Recognition complete", None);
@@ -809,6 +810,7 @@ fn detect_notes(
                 .unwrap_or_else(|| staff.accidental_at(pitch)),
             accidental_explicit: accidental.is_some(),
             duration,
+            beam: BeamState::Single,
             dots: detect_dots(binary, staff, x, y),
             triplet: false,
             tuplet: None,
@@ -1153,6 +1155,113 @@ fn trace_stems(
         }
     }
     (best, attached)
+}
+
+fn assign_beams(image: &GrayImage, score: &mut Score) {
+    for (staff_index, staff) in score.staves.iter().enumerate() {
+        let gap = staff.spacing();
+        // Chord heads sharing a stem receive the same position in the group.
+        let mut stems: Vec<(Stem, Vec<usize>)> = Vec::new();
+        for (index, note) in score
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| note.staff == staff_index && note.duration.flag_count() > 0)
+        {
+            let Some(stem) = find_stem(image, note.x, note.y, gap) else {
+                continue;
+            };
+            if let Some((_, heads)) = stems.iter_mut().find(|(other, heads)| {
+                (other.x - stem.x).abs() as f32 <= gap * 0.25
+                    && other.direction == stem.direction
+                    && score.notes[heads[0]].voice == note.voice
+            }) {
+                heads.push(index);
+            } else {
+                stems.push((stem, vec![index]));
+            }
+        }
+        stems.sort_by_key(|(stem, _)| stem.x);
+        let mut links = vec![(false, false); stems.len()];
+        for left in 0..stems.len() {
+            let (a, heads) = &stems[left];
+            let note = &score.notes[heads[0]];
+            let Some(right) = (left + 1..stems.len()).find(|&right| {
+                let (b, heads) = &stems[right];
+                b.direction == a.direction && score.notes[heads[0]].voice == note.voice
+            }) else {
+                continue;
+            };
+            let (b, other_heads) = &stems[right];
+            let next = &score.notes[other_heads[0]];
+            if score
+                .barlines
+                .iter()
+                .any(|bar| bar.staff == staff_index && bar.x > note.x && bar.x <= next.x)
+                || score.rests.iter().any(|rest| {
+                    rest.staff == staff_index
+                        && rest.voice == note.voice
+                        && rest.x > note.x
+                        && rest.x <= next.x
+                })
+                || score.notes.iter().any(|other| {
+                    other.staff == staff_index
+                        && other.voice == note.voice
+                        && other.x > note.x + gap * 0.35
+                        && other.x < next.x - gap * 0.35
+                        && other.duration.flag_count() == 0
+                })
+            {
+                continue;
+            }
+            // Require thick ink along the entire primary beam, including the
+            // space between flags. Thin staff lines cannot establish a link.
+            let distance = b.x - a.x;
+            if distance as f32 <= gap {
+                continue;
+            }
+            let connected = (-6..=10).any(|offset| {
+                let offset = offset as f32 * 0.05;
+                let mut covered = 0;
+                let mut samples = 0;
+                let mut blank = 0;
+                let mut longest_blank = 0;
+                for x in a.x + (gap * 0.4) as i32..b.x - (gap * 0.4) as i32 {
+                    let t = (x - a.x) as f32 / distance as f32;
+                    let y = a.tip as f32 + (b.tip - a.tip) as f32 * t + offset * gap;
+                    let ink = [-0.09, 0.0, 0.09]
+                        .iter()
+                        .all(|thickness| dark(image, x, (y + thickness * gap).round() as i32));
+                    samples += 1;
+                    if ink {
+                        covered += 1;
+                        blank = 0;
+                    } else {
+                        blank += 1;
+                    }
+                    longest_blank = longest_blank.max(blank);
+                }
+                samples > 0
+                    && covered as f32 / samples as f32 >= 0.9
+                    && longest_blank as f32 <= gap * 0.4
+            });
+            if connected {
+                links[left].1 = true;
+                links[right].0 = true;
+            }
+        }
+        for ((_, heads), (left, right)) in stems.into_iter().zip(links) {
+            let state = match (left, right) {
+                (false, false) => BeamState::Single,
+                (false, true) => BeamState::Begin,
+                (true, true) => BeamState::Continue,
+                (true, false) => BeamState::End,
+            };
+            for index in heads {
+                score.notes[index].beam = state;
+            }
+        }
+    }
 }
 
 fn has_beam_extension(image: &GrayImage, stem: Stem, gap: f32) -> bool {
@@ -2397,6 +2506,16 @@ mod tests {
                     "down {down}, beams {beams}: {:?}",
                     score.notes
                 );
+                assert_eq!(
+                    score.notes[0].beam,
+                    BeamState::Begin,
+                    "down {down}, beams {beams}"
+                );
+                assert_eq!(
+                    score.notes[1].beam,
+                    BeamState::End,
+                    "down {down}, beams {beams}"
+                );
                 let expected = match beams {
                     1 => Duration::Eighth,
                     2 => Duration::Sixteenth,
@@ -2408,6 +2527,96 @@ mod tests {
                     "down {down}, beams {beams}: {:?}",
                     score.notes
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn beam_groups_include_middle_notes_and_chords_but_exclude_separate_flags() {
+        for down in [false, true] {
+            for scale in [0.75, 1.0, 1.5] {
+                let mut image = GrayImage::from_pixel(500, 300, Luma([255]));
+                let staff = Staff {
+                    lines: [120.0, 140.0, 160.0, 180.0, 200.0],
+                    left: 20.0,
+                    right: 480.0,
+                    header: Default::default(),
+                };
+                for y in staff.lines {
+                    for x in 20..480 {
+                        image.put_pixel(x, y as u32, Luma([0]));
+                    }
+                }
+                let head_y = if down { 140 } else { 180 };
+                let tip = if down { 240 } else { 60 };
+                let mut score = Score {
+                    staves: vec![staff],
+                    ..Default::default()
+                };
+                for x in [100, 190, 280, 390] {
+                    let index = score.add_note(x as f32, head_y as f32).unwrap();
+                    score.notes[index].duration = Duration::Eighth;
+                    let stem_x = x + if down { -11 } else { 11 };
+                    imageproc::drawing::draw_filled_ellipse_mut(
+                        &mut image,
+                        (x, head_y),
+                        12,
+                        7,
+                        Luma([0]),
+                    );
+                    for y in tip.min(head_y)..=tip.max(head_y) {
+                        for column in stem_x..=stem_x + 1 {
+                            image.put_pixel(column as u32, y as u32, Luma([0]));
+                        }
+                    }
+                }
+                let start = if down { 89 } else { 111 };
+                for x in start..=start + 181 {
+                    for y in tip..tip + 6 {
+                        image.put_pixel(x as u32, y as u32, Luma([0]));
+                    }
+                }
+                // An isolated hook must not connect back across the whitespace.
+                for x in 379..410 {
+                    for y in tip..tip + 6 {
+                        image.put_pixel(x, y as u32, Luma([0]));
+                    }
+                }
+                let mut chord = score.notes[0].clone();
+                chord.y += if down { 20.0 } else { -20.0 };
+                chord.pitch = score.staves[0].pitch_at(chord.y);
+                imageproc::drawing::draw_filled_ellipse_mut(
+                    &mut image,
+                    (100, chord.y as i32),
+                    12,
+                    7,
+                    Luma([0]),
+                );
+                score.notes.push(chord);
+                let image = image::imageops::resize(
+                    &image,
+                    (500.0 * scale) as u32,
+                    (300.0 * scale) as u32,
+                    image::imageops::FilterType::Nearest,
+                );
+                score.staves[0].lines = score.staves[0].lines.map(|y| y * scale);
+                for note in &mut score.notes {
+                    note.x *= scale;
+                    note.y *= scale;
+                }
+                assign_beams(&image, &mut score);
+                assert_eq!(
+                    score.notes.iter().map(|n| n.beam).collect::<Vec<_>>(),
+                    [
+                        BeamState::Begin,
+                        BeamState::Continue,
+                        BeamState::End,
+                        BeamState::Single,
+                        BeamState::Begin
+                    ],
+                    "down {down}, scale {scale}"
+                );
+                assert_eq!(crate::beams::groups(&score, 0)[0].chords[0].len(), 2);
             }
         }
     }

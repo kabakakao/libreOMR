@@ -1,3 +1,4 @@
+pub mod beams;
 mod bow;
 pub mod diagnostics;
 pub mod i18n;

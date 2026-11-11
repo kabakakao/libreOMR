@@ -4,12 +4,237 @@ use std::{collections::HashMap, sync::OnceLock};
 use ab_glyph::{Font, FontRef};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use libreomr::model::{
-    Articulation, BarlineKind, Clef, Duration, RepeatMark, RepeatMarkKind, Score, Span, SpanKind,
-    TimeSignature,
+    Articulation, BarlineKind, BeamState, Clef, Duration, RepeatMark, RepeatMarkKind, Score, Span,
+    SpanKind, TimeSignature,
 };
 use libreomr::rhythm::MeasureValidity;
 
 const GAP: f32 = 12.0;
+
+#[derive(Clone, Copy)]
+struct NoteStem {
+    x: f32,
+    tip: f32,
+    down: bool,
+    base: f32,
+    head_x: f32,
+    owner: usize,
+    scale: f32,
+    beamed: bool,
+}
+
+struct BeamSegment {
+    from: [f32; 2],
+    to: [f32; 2],
+    down: bool,
+    scale: f32,
+}
+
+fn beam_geometry(
+    score: &Score,
+    staff_index: usize,
+    voices: &VoiceLayout,
+    map_x: impl Fn(f32) -> f32,
+) -> (HashMap<usize, NoteStem>, Vec<BeamSegment>) {
+    let staff = &score.staves[staff_index];
+    let relative = |pitch| (staff.y_at_pitch(pitch) - staff.lines[0]) / staff.spacing();
+    let mut stems = HashMap::new();
+    let mut segments = Vec::new();
+    for group in libreomr::beams::groups(score, staff_index) {
+        let notes: Vec<_> = group
+            .chords
+            .iter()
+            .flatten()
+            .map(|&i| &score.notes[i])
+            .collect();
+        let level = notes.iter().map(|n| relative(n.pitch)).sum::<f32>() / notes.len() as f32;
+        let first = notes[0];
+        let down = voices.stem_down(first.x, first.voice, level);
+        let sign = if down { 1.0 } else { -1.0 };
+        let scale = notes
+            .iter()
+            .map(|n| n.notation_scale())
+            .fold(0.0_f32, f32::max);
+        let stem_x = |i: usize| {
+            let note = &score.notes[group.chords[i][0]];
+            map_x(note.x)
+                - sign
+                    * 0.45
+                    * notation_width(
+                        '\u{e0a4}',
+                        notation_height('\u{e0a4}') * note.notation_scale(),
+                    )
+        };
+        let last = group.chords.len() - 1;
+        let x0 = stem_x(0);
+        let width = stem_x(last) - x0;
+        if width <= 0.0 {
+            continue;
+        }
+        let chord_level = |i: usize| {
+            group.chords[i]
+                .iter()
+                .map(|&i| relative(score.notes[i].pitch))
+                .sum::<f32>()
+                / group.chords[i].len() as f32
+        };
+        let rise = ((chord_level(last) - chord_level(0)) * 0.25).clamp(-0.5, 0.5);
+        let slope = rise / width;
+        // Extend every stem far enough to reach one common beam line.
+        let mut intercept = if down {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        };
+        for (chord, heads) in group.chords.iter().enumerate() {
+            for &index in heads {
+                let note = &score.notes[index];
+                let length =
+                    (3.3 + note.duration.flag_count().saturating_sub(2) as f32 * 0.5) * scale;
+                let tip = relative(note.pitch) + sign * length - slope * (stem_x(chord) - x0);
+                intercept = if down {
+                    intercept.max(tip)
+                } else {
+                    intercept.min(tip)
+                };
+            }
+        }
+        for (chord, heads) in group.chords.iter().enumerate() {
+            let x = stem_x(chord);
+            let tip = intercept + slope * (x - x0);
+            let base = heads
+                .iter()
+                .map(|&i| relative(score.notes[i].pitch))
+                .reduce(|a, b| if down { a.min(b) } else { a.max(b) })
+                .unwrap();
+            for &index in heads {
+                stems.insert(
+                    index,
+                    NoteStem {
+                        x,
+                        tip,
+                        down,
+                        base,
+                        head_x: map_x(score.notes[heads[0]].x),
+                        owner: heads[0],
+                        scale,
+                        beamed: true,
+                    },
+                );
+            }
+            for level in 1..=score.notes[heads[0]].duration.flag_count() {
+                let value = group.value(score, chord, level);
+                let end_x = match value {
+                    "begin" | "continue" => stem_x(chord + 1),
+                    "forward hook" => x + (GAP * scale).min((stem_x(chord + 1) - x) * 0.45),
+                    "backward hook" => x - (GAP * scale).min((x - stem_x(chord - 1)) * 0.45),
+                    _ => continue,
+                };
+                let offset = -sign * (level - 1) as f32 * 0.75 * scale;
+                segments.push(BeamSegment {
+                    from: [x, tip + offset],
+                    to: [end_x, intercept + slope * (end_x - x0) + offset],
+                    down,
+                    scale,
+                });
+            }
+        }
+    }
+    (stems, segments)
+}
+fn stem_geometry(
+    score: &Score,
+    staff_index: usize,
+    voices: &VoiceLayout,
+    map_x: impl Fn(f32) -> f32,
+) -> (HashMap<usize, NoteStem>, Vec<BeamSegment>) {
+    let (mut stems, segments) = beam_geometry(score, staff_index, voices, &map_x);
+    let staff = &score.staves[staff_index];
+    let relative = |pitch| (staff.y_at_pitch(pitch) - staff.lines[0]) / staff.spacing();
+    let mut notes: Vec<_> = score
+        .notes
+        .iter()
+        .enumerate()
+        .filter(|(i, n)| {
+            n.staff == staff_index && n.duration != Duration::Whole && !stems.contains_key(i)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    notes.sort_by(|&a, &b| {
+        let a = &score.notes[a];
+        let b = &score.notes[b];
+        a.voice
+            .cmp(&b.voice)
+            .then(a.grace.cmp(&b.grace))
+            .then(a.x.total_cmp(&b.x))
+    });
+    let mut chords: Vec<Vec<usize>> = Vec::new();
+    for index in notes {
+        let note = &score.notes[index];
+        if let Some(chord) = chords.last_mut() {
+            let first = &score.notes[chord[0]];
+            if first.voice == note.voice
+                && first.grace == note.grace
+                && first.duration == note.duration
+                && first.dots == note.dots
+                && first.tuplet_ratio() == note.tuplet_ratio()
+                && first.beam == note.beam
+                && (note.x - first.x).abs() <= staff.spacing() * 0.35
+                && !score
+                    .barlines
+                    .iter()
+                    .any(|bar| bar.staff == staff_index && bar.x > first.x && bar.x <= note.x)
+            {
+                chord.push(index);
+                continue;
+            }
+        }
+        chords.push(vec![index]);
+    }
+    for chord in chords.into_iter().filter(|chord| chord.len() > 1) {
+        let first = &score.notes[chord[0]];
+        let levels: Vec<_> = chord
+            .iter()
+            .map(|&i| relative(score.notes[i].pitch))
+            .collect();
+        let down = voices.stem_down(
+            first.x,
+            first.voice,
+            levels.iter().sum::<f32>() / levels.len() as f32,
+        );
+        let scale = chord
+            .iter()
+            .map(|&i| score.notes[i].notation_scale())
+            .fold(0.0_f32, f32::max);
+        let length = (3.3 + first.duration.flag_count().saturating_sub(2) as f32 * 0.5) * scale;
+        let low = levels.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let high = levels.iter().copied().fold(f32::INFINITY, f32::min);
+        let character = if first.duration == Duration::Half {
+            '\u{e0a3}'
+        } else {
+            '\u{e0a4}'
+        };
+        let head_x = map_x(first.x);
+        let stem = NoteStem {
+            x: head_x
+                + if down { -1.0 } else { 1.0 }
+                    * 0.45
+                    * notation_width(character, notation_height(character) * scale),
+            tip: if down { low + length } else { high - length },
+            down,
+            base: if down { high } else { low },
+            head_x,
+            owner: chord[0],
+            scale,
+            beamed: false,
+        };
+        for index in chord {
+            stems.insert(index, stem);
+        }
+    }
+    (stems, segments)
+}
+
 // A second voice keeps its lower placement even in a measure where voice 1 is silent.
 // Voice 1 uses ordinary pitch-based stems again in measures without other voices.
 #[derive(Clone)]
@@ -1289,6 +1514,15 @@ impl Preview {
             positioned.push((cursor, item));
         }
         let relative = |pitch| (staff.y_at_pitch(pitch) - staff.lines[0]) / staff.spacing();
+        let (note_stems, _) = stem_geometry(score, staff_index, &voices, |source| {
+            positioned
+                .iter()
+                .find_map(|&(x, item)| match item {
+                    Item::Note(index) if score.notes[index].x == source => Some(x),
+                    _ => None,
+                })
+                .unwrap_or(header_width)
+        });
         // Reserve space for the actual notation, including the side on which
         // stems and articulations are drawn, rather than padding every pitch
         // by a full stem length in both directions.
@@ -1309,17 +1543,27 @@ impl Preview {
         {
             upper = upper.min(-2.0);
         }
-        for note in score.notes.iter().filter(|note| note.staff == staff_index) {
+        for (index, note) in score
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| note.staff == staff_index)
+        {
             let level = relative(note.pitch);
-            let down = voices.stem_down(note.x, note.voice, level);
+            let shared_stem = note_stems.get(&index);
+            let down = shared_stem.map_or_else(
+                || voices.stem_down(note.x, note.voice, level),
+                |stem| stem.down,
+            );
             upper = upper.min(level - 0.6);
             lower = lower.max(level + 0.6);
             if note.duration != Duration::Whole {
                 let stem = 3.3 + note.duration.flag_count().saturating_sub(2) as f32 * 0.5;
-                let tip = level + if down { stem } else { -stem };
+                let tip =
+                    shared_stem.map_or(level + if down { stem } else { -stem }, |stem| stem.tip);
                 upper = upper.min(tip - 0.1);
                 lower = lower.max(tip + 0.1);
-                if note.duration.flag_count() > 0 {
+                if note.duration.flag_count() > 0 && shared_stem.is_none_or(|stem| !stem.beamed) {
                     let character = char::from_u32(
                         0xe240 + (note.duration.flag_count() as u32 - 1) * 2 + u32::from(down),
                     )
@@ -1698,6 +1942,20 @@ impl Preview {
                 top + level * GAP * scale,
             )
         };
+        let (note_stems, beam_segments) = stem_geometry(score, staff_index, &voices, map_x);
+        for segment in beam_segments {
+            let from = point(segment.from[0], segment.from[1]);
+            let to = point(segment.to[0], segment.to[1]);
+            let thickness = Vec2::new(
+                0.0,
+                GAP * 0.45 * segment.scale * scale * if segment.down { -1.0 } else { 1.0 },
+            );
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![from, to, to + thickness, from + thickness],
+                Color32::BLACK,
+                Stroke::NONE,
+            ));
+        }
         let line = |from, to, thickness| {
             crisp_line(ui, from, to, thickness * scale, Color32::BLACK);
         };
@@ -1955,6 +2213,8 @@ impl Preview {
             match item {
                 Item::Note(index) => {
                     let note = &score.notes[index];
+                    let shared_stem = note_stems.get(&index);
+                    let x = shared_stem.map_or(x, |stem| stem.head_x);
                     let note_scale = note.notation_scale();
                     let level = relative(note.pitch);
                     let at = point(x, level);
@@ -2007,29 +2267,74 @@ impl Preview {
                         Vec2::splat(0.5),
                         color,
                     );
-                    let down = voices.stem_down(note.x, note.voice, level);
+                    let down = shared_stem.map_or_else(
+                        || voices.stem_down(note.x, note.voice, level),
+                        |stem| stem.down,
+                    );
                     let stem_length = GAP
                         * note_scale
                         * (3.3 + note.duration.flag_count().saturating_sub(2) as f32 * 0.5);
-                    let tip = at
-                        + Vec2::new(
-                            if down { -size.x * 0.45 } else { size.x * 0.45 },
-                            if down {
-                                stem_length * scale
-                            } else {
-                                -stem_length * scale
-                            },
-                        );
-                    if note.duration != Duration::Whole {
+                    let tip = shared_stem.map_or_else(
+                        || {
+                            at + Vec2::new(
+                                if down { -size.x * 0.45 } else { size.x * 0.45 },
+                                if down {
+                                    stem_length * scale
+                                } else {
+                                    -stem_length * scale
+                                },
+                            )
+                        },
+                        |stem| point(stem.x, stem.tip),
+                    );
+                    let stem_owner = shared_stem.is_none_or(|stem| stem.owner == index);
+                    let stem_scale = shared_stem.map_or(note_scale, |stem| stem.scale);
+                    if note.duration != Duration::Whole && stem_owner {
                         crisp_line(
                             ui,
-                            Pos2::new(tip.x, at.y),
+                            shared_stem
+                                .map_or(Pos2::new(tip.x, at.y), |stem| point(stem.x, stem.base)),
                             tip,
-                            GAP * 0.12 * scale * note_scale,
+                            GAP * 0.12 * scale * stem_scale,
                             color,
                         );
                     }
-                    if note.duration.flag_count() > 0 {
+                    let beam_stub = fit_object && note.beam != BeamState::Single;
+                    if note.duration.flag_count() > 0 && beam_stub && stem_owner {
+                        let sign = if down { -1.0 } else { 1.0 };
+                        for level in 0..note.duration.flag_count() {
+                            let at = tip
+                                + Vec2::new(
+                                    0.0,
+                                    sign * GAP * 0.75 * level as f32 * scale * note_scale,
+                                );
+                            let left = if matches!(note.beam, BeamState::Continue | BeamState::End)
+                            {
+                                16.0 * scale * note_scale
+                            } else {
+                                0.0
+                            };
+                            let right =
+                                if matches!(note.beam, BeamState::Begin | BeamState::Continue) {
+                                    16.0 * scale * note_scale
+                                } else {
+                                    0.0
+                                };
+                            let thickness = Vec2::new(0.0, sign * GAP * 0.45 * scale * note_scale);
+                            let from = at - Vec2::new(left, 0.0);
+                            let to = at + Vec2::new(right, 0.0);
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                vec![from, to, to + thickness, from + thickness],
+                                color,
+                                Stroke::NONE,
+                            ));
+                        }
+                    }
+                    if note.duration.flag_count() > 0
+                        && shared_stem.is_none_or(|stem| !stem.beamed)
+                        && !beam_stub
+                        && stem_owner
+                    {
                         let character = char::from_u32(
                             0xe240 + (note.duration.flag_count() as u32 - 1) * 2 + u32::from(down),
                         )
@@ -2038,7 +2343,7 @@ impl Preview {
                             ui,
                             character,
                             tip,
-                            notation_height(character) * note_scale,
+                            notation_height(character) * stem_scale,
                             Vec2::ZERO,
                             color,
                         );
@@ -2125,8 +2430,15 @@ impl Preview {
                             );
                         }
                     }
-                    let head_bounds = Rect::from_center_size(at, Vec2::splat(24.0 * scale));
-                    let hit_bounds = if note.duration == Duration::Whole {
+                    let head_bounds = Rect::from_center_size(
+                        at,
+                        if shared_stem.is_some() {
+                            size + Vec2::splat(4.0 * scale)
+                        } else {
+                            Vec2::splat(24.0 * scale)
+                        },
+                    );
+                    let hit_bounds = if note.duration == Duration::Whole || shared_stem.is_some() {
                         head_bounds
                     } else {
                         head_bounds.union(Rect::from_two_pos(at, tip).expand(5.0 * scale))
@@ -2137,6 +2449,46 @@ impl Preview {
                         .clicked()
                     {
                         clicked = Some(Selection::Note(index));
+                    }
+                    if let Some(stem) = shared_stem.filter(|stem| stem.owner == index) {
+                        // A shared stem selects its first head. Keep the other
+                        // heads clickable even where the stem passes beside them.
+                        let stem_bounds = Rect::from_two_pos(point(stem.x, stem.base), tip)
+                            .expand2(Vec2::new(5.0 * scale, 0.0));
+                        let mut heads: Vec<_> = note_stems
+                            .iter()
+                            .filter(|(_, other)| other.owner == stem.owner)
+                            .map(|(&i, _)| point(stem.head_x, relative(score.notes[i].pitch)).y)
+                            .collect();
+                        heads.sort_by(f32::total_cmp);
+                        let mut cursor = stem_bounds.top();
+                        for (segment, y) in heads
+                            .into_iter()
+                            .chain(std::iter::once(stem_bounds.bottom() + 8.0 * scale))
+                            .enumerate()
+                        {
+                            let end = (y - 8.0 * scale).min(stem_bounds.bottom());
+                            if end > cursor
+                                && ui
+                                    .interact(
+                                        Rect::from_min_max(
+                                            Pos2::new(stem_bounds.left(), cursor),
+                                            Pos2::new(stem_bounds.right(), end),
+                                        ),
+                                        ui.id().with(("chord_stem", index, segment)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{}  {}",
+                                        note.pitch_label(),
+                                        note.duration_label()
+                                    ))
+                                    .clicked()
+                            {
+                                clicked = Some(Selection::Note(index));
+                            }
+                            cursor = cursor.max(y + 8.0 * scale);
+                        }
                     }
                 }
                 Item::Rest(index) => {
@@ -3800,6 +4152,324 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn unbeamed_chords_share_one_stem_and_flag_and_keep_each_head_clickable() {
+        for duration in [
+            Duration::Half,
+            Duration::Quarter,
+            Duration::Eighth,
+            Duration::Sixteenth,
+            Duration::ThirtySecond,
+            Duration::SixtyFourth,
+        ] {
+            for voice in [1, 2] {
+                for top in [48.0, 72.0] {
+                    for density in [1.0, 2.0] {
+                        let mut score = voice_score(96.0, Duration::Quarter);
+                        score.notes.clear();
+                        score.rests.clear();
+                        for (i, dx) in [0.0, 2.0, 3.0].into_iter().enumerate() {
+                            let index = score.add_note(100.0 + dx, top + i as f32 * 24.0).unwrap();
+                            score.notes[index].duration = duration;
+                            score.notes[index].voice = voice;
+                        }
+                        let before = serde_json::to_value(&score).unwrap();
+                        let context = egui::Context::default();
+                        context.set_pixels_per_point(density);
+                        let mut preview = Preview::fitted();
+                        let render = |preview: &mut Preview, events| {
+                            let mut clicked = None;
+                            let output = context.run(
+                                egui::RawInput {
+                                    screen_rect: Some(Rect::from_min_size(
+                                        Pos2::ZERO,
+                                        Vec2::new(760.0, 520.0),
+                                    )),
+                                    events,
+                                    ..Default::default()
+                                },
+                                |context| {
+                                    egui::CentralPanel::default().show(context, |ui| {
+                                        clicked = preview.show(ui, &score, 0, None);
+                                    });
+                                },
+                            );
+                            (output, clicked)
+                        };
+                        let mut output = render(&mut preview, vec![]).0;
+                        for _ in 0..2 {
+                            output = render(&mut preview, vec![]).0;
+                        }
+                        let stems = stems(&output, preview.scale);
+                        assert_eq!(
+                            stems.len(),
+                            1,
+                            "{duration:?}, voice {voice}, top {top}, density {density}"
+                        );
+                        let down = voice == 2 || top == 48.0;
+                        assert_eq!(stems[0][1].y > stems[0][0].y, down);
+                        let glyph_bounds = |character| {
+                            output
+                                .shapes
+                                .iter()
+                                .filter_map(|shape| match &shape.shape {
+                                    egui::Shape::Mesh(mesh)
+                                        if preview.glyphs.iter().any(|((c, _), glyph)| {
+                                            *c == character && mesh.texture_id == glyph.texture.id()
+                                        }) =>
+                                    {
+                                        Some(mesh.calc_bounds())
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        let head = if duration == Duration::Half {
+                            '\u{e0a3}'
+                        } else {
+                            '\u{e0a4}'
+                        };
+                        let heads = glyph_bounds(head);
+                        assert_eq!(heads.len(), 3);
+                        assert!(
+                            heads
+                                .iter()
+                                .all(
+                                    |bounds| (bounds.center().x - heads[0].center().x).abs() <= 1.0
+                                )
+                        );
+                        let flags: Vec<_> =
+                            ('\u{e240}'..='\u{e247}').flat_map(glyph_bounds).collect();
+                        assert_eq!(flags.len(), usize::from(duration.flag_count() > 0));
+                        for bounds in heads.iter().chain(&flags) {
+                            assert!(
+                                output
+                                    .shapes
+                                    .iter()
+                                    .any(|shape| shape.clip_rect.contains_rect(*bounds))
+                            );
+                        }
+                        for (index, head) in heads.iter().enumerate() {
+                            let target = head.center();
+                            let mut clicked = None;
+                            for pressed in [true, false] {
+                                clicked = render(
+                                    &mut preview,
+                                    vec![
+                                        egui::Event::PointerMoved(target),
+                                        egui::Event::PointerButton {
+                                            pos: target,
+                                            button: egui::PointerButton::Primary,
+                                            pressed,
+                                            modifiers: egui::Modifiers::NONE,
+                                        },
+                                    ],
+                                )
+                                .1
+                                .or(clicked);
+                            }
+                            assert_eq!(
+                                clicked,
+                                Some(Selection::Note(index)),
+                                "select chord head {index}"
+                            );
+                        }
+                        let target = stems[0][0].lerp(stems[0][1], 0.93);
+                        let mut clicked = None;
+                        for pressed in [true, false] {
+                            clicked = render(
+                                &mut preview,
+                                vec![
+                                    egui::Event::PointerMoved(target),
+                                    egui::Event::PointerButton {
+                                        pos: target,
+                                        button: egui::PointerButton::Primary,
+                                        pressed,
+                                        modifiers: egui::Modifiers::NONE,
+                                    },
+                                ],
+                            )
+                            .1
+                            .or(clicked);
+                        }
+                        assert_eq!(clicked, Some(Selection::Note(0)), "select shared stem");
+                        assert_eq!(serde_json::to_value(&score).unwrap(), before);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_stems_respect_voices_values_grace_notes_and_boundaries() {
+        let mut score = voice_score(96.0, Duration::Quarter);
+        score.notes.clear();
+        score.rests.clear();
+        for y in [84.0, 108.0] {
+            score.add_note(100.0, y);
+        }
+        let shared = |score: &Score| stem_geometry(score, 0, &VoiceLayout::new(score, 0), |x| x).0;
+        assert_eq!(shared(&score).len(), 2);
+        let mut changed = score.clone();
+        changed.notes[1].voice = 2;
+        assert!(shared(&changed).is_empty());
+        changed = score.clone();
+        changed.notes[1].duration = Duration::Half;
+        assert!(shared(&changed).is_empty());
+        changed = score.clone();
+        changed.notes[1].dots = 1;
+        assert!(shared(&changed).is_empty());
+        changed = score.clone();
+        changed.notes[1].grace = true;
+        assert!(shared(&changed).is_empty());
+        changed = score.clone();
+        changed.notes[1].tuplet = Some(Default::default());
+        assert!(shared(&changed).is_empty());
+        changed = score.clone();
+        for note in &mut changed.notes {
+            note.duration = Duration::Whole;
+        }
+        assert!(shared(&changed).is_empty());
+        changed = score.clone();
+        changed.notes[1].x = 103.0;
+        changed.barlines.push(Barline {
+            staff: 0,
+            x: 101.0,
+            kind: BarlineKind::Single,
+            confirmed: true,
+        });
+        assert!(shared(&changed).is_empty());
+        changed = score.clone();
+        changed.notes[1].x = 180.0;
+        assert!(shared(&changed).is_empty());
+    }
+
+    #[test]
+    fn beams_join_stems_replace_flags_and_fit_the_preview() {
+        for voice in [1, 2] {
+            for density in [1.0, 2.0] {
+                for size in [Vec2::new(760.0, 520.0), Vec2::new(1280.0, 820.0)] {
+                    let mut score = voice_score(96.0, Duration::Quarter);
+                    score.notes.clear();
+                    score.rests.clear();
+                    for (i, (y, duration, beam)) in [
+                        (96.0, Duration::Sixteenth, BeamState::Begin),
+                        (72.0, Duration::Eighth, BeamState::Continue),
+                        (84.0, Duration::SixtyFourth, BeamState::End),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let index = score.add_note(100.0 + i as f32 * 80.0, y).unwrap();
+                        let note = &mut score.notes[index];
+                        note.voice = voice;
+                        note.duration = duration;
+                        note.beam = beam;
+                    }
+                    let mut chord = score.notes[0].clone();
+                    chord.pitch -= 2;
+                    score.notes.push(chord);
+                    let context = egui::Context::default();
+                    context.set_pixels_per_point(density);
+                    let mut preview = Preview::fitted();
+                    let mut output = None;
+                    for _ in 0..3 {
+                        output = Some(context.run(
+                            egui::RawInput {
+                                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                                ..Default::default()
+                            },
+                            |context| {
+                                egui::CentralPanel::default().show(context, |ui| {
+                                    preview.show(ui, &score, 0, None);
+                                });
+                            },
+                        ));
+                    }
+                    let output = output.unwrap();
+                    assert!(
+                        !preview
+                            .glyphs
+                            .keys()
+                            .any(|(c, _)| ('\u{e240}'..='\u{e247}').contains(c))
+                    );
+                    let beams: Vec<_> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            egui::Shape::Path(path)
+                                if path.closed
+                                    && path.points.len() == 4
+                                    && path.fill == Color32::BLACK =>
+                            {
+                                let bounds = path.visual_bounding_rect();
+                                assert!(
+                                    shape.clip_rect.expand(1.0).contains_rect(bounds),
+                                    "{bounds:?} clipped by {:?}",
+                                    shape.clip_rect
+                                );
+                                Some(bounds)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(beams.len(), 6);
+                    let stems = stems(&output, preview.scale);
+                    assert_eq!(stems.len(), 3);
+                    for stem in stems {
+                        assert_eq!(stem[1].y > stem[0].y, voice == 2);
+                        assert!(
+                            beams.iter().any(|beam| beam.expand(1.5).contains(stem[1])),
+                            "stem tip {:?} misses beam",
+                            stem[1]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn object_preview_shows_beam_start_middle_and_end_as_stubs() {
+        for state in [BeamState::Begin, BeamState::Continue, BeamState::End] {
+            let mut score = object_score();
+            score.notes[0].beam = state;
+            let context = egui::Context::default();
+            let mut preview = Preview::fitted();
+            let output = object_output(
+                &context,
+                &mut preview,
+                &score,
+                Selection::Note(0),
+                Vec2::new(320.0, 240.0),
+            );
+            assert!(
+                !preview
+                    .glyphs
+                    .keys()
+                    .any(|(c, _)| ('\u{e240}'..='\u{e247}').contains(c))
+            );
+            let stems = stems(&output, preview.scale);
+            assert_eq!(stems.len(), 1);
+            let stem_x = stems[0][1].x;
+            let mut count = 0;
+            for shape in &output.shapes {
+                if let egui::Shape::Path(path) = &shape.shape
+                    && path.closed
+                    && path.points.len() == 4
+                    && path.fill == Color32::BLACK
+                {
+                    let bounds = path.visual_bounding_rect();
+                    assert!(shape.clip_rect.expand(1.0).contains_rect(bounds));
+                    assert_eq!(bounds.left() < stem_x - 2.0, state != BeamState::Begin);
+                    assert_eq!(bounds.right() > stem_x + 2.0, state != BeamState::End);
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 2);
+        }
     }
 
     #[test]

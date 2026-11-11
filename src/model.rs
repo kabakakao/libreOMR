@@ -100,6 +100,28 @@ impl Duration {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BeamState {
+    #[default]
+    Single,
+    Begin,
+    Continue,
+    End,
+}
+
+impl BeamState {
+    pub const ALL: [Self; 4] = [Self::Single, Self::Begin, Self::Continue, Self::End];
+
+    pub fn label(self) -> &'static str {
+        crate::i18n::tr(match self {
+            Self::Single => "Single note",
+            Self::Begin => "Beam start",
+            Self::Continue => "Beam middle",
+            Self::End => "Beam end",
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Articulation {
     None,
@@ -600,6 +622,8 @@ pub struct Note {
     pub accidental_explicit: bool,
     pub duration: Duration,
     #[serde(default)]
+    pub beam: BeamState,
+    #[serde(default)]
     pub dots: u8,
     #[serde(default)]
     pub triplet: bool,
@@ -1086,6 +1110,7 @@ impl Score {
             accidental: staff.accidental_at(pitch),
             accidental_explicit: false,
             duration: Duration::Quarter,
+            beam: BeamState::Single,
             dots: 0,
             triplet: false,
             tuplet: None,
