@@ -729,7 +729,7 @@ impl Syllabic {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Lyric {
     pub note: usize,
     pub verse: u16,
@@ -761,7 +761,7 @@ impl LyricPlacement {
 }
 
 /// Positioned Unicode from the PDF, in the same pixel coordinates as its raster.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextGlyph {
     pub text: String,
     pub baseline: f32,

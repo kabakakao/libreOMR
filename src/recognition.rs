@@ -114,11 +114,32 @@ pub fn recognize(image: &GrayImage) -> Score {
     recognize_with_progress(image, |_| {})
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecognitionOptions {
+    /// Run text OCR and propose lyrics. Disabled by default to avoid false lyrics.
+    pub lyrics: bool,
+}
+
+/// Explicitly opt in to text OCR and lyric proposals.
 pub fn recognize_with_text(
     image: &GrayImage,
     text: Vec<crate::model::TextGlyph>,
+    progress: impl FnMut(RecognitionProgress),
+) -> Result<Score, String> {
+    recognize_with_options(image, text, RecognitionOptions { lyrics: true }, progress)
+}
+
+pub fn recognize_with_options(
+    image: &GrayImage,
+    text: Vec<crate::model::TextGlyph>,
+    options: RecognitionOptions,
     mut progress: impl FnMut(RecognitionProgress),
 ) -> Result<Score, String> {
+    if !options.lyrics {
+        let mut score = recognize_with_progress(image, progress);
+        crate::score_structure::set_source_text(&mut score, text);
+        return Ok(score);
+    }
     let mut score = recognize_with_progress(image, |mut step| {
         step.total_steps = 14;
         progress(step);
@@ -148,6 +169,50 @@ pub fn recognize_with_text(
         staff: None,
     });
     Ok(score)
+}
+
+/// Add lyrics to an existing score without re-recognizing notation or replacing
+/// existing syllables (including unreviewed manual corrections).
+pub fn recognize_lyrics(
+    image: &GrayImage,
+    score: &mut Score,
+    mut progress: impl FnMut(RecognitionProgress),
+) -> Result<(), String> {
+    if score.source_text.is_empty() {
+        progress(RecognitionProgress {
+            stage: "Recognize scanned text",
+            completed_steps: 0,
+            total_steps: 2,
+            staff: None,
+        });
+        score.source_text = crate::text_recognition::recognize(image, &score.staves)?;
+    }
+    progress(RecognitionProgress {
+        stage: "Assign lyrics to notes",
+        completed_steps: 1,
+        total_steps: 2,
+        staff: None,
+    });
+    let mut existing = std::mem::take(&mut score.lyrics);
+    let occupied: std::collections::HashSet<_> = existing
+        .iter()
+        .map(|lyric| (lyric.note, lyric.verse, lyric.placement))
+        .collect();
+    crate::score_structure::attach_lyrics(score);
+    existing.extend(
+        score
+            .lyrics
+            .drain(..)
+            .filter(|lyric| !occupied.contains(&(lyric.note, lyric.verse, lyric.placement))),
+    );
+    score.lyrics = existing;
+    progress(RecognitionProgress {
+        stage: "Recognition complete",
+        completed_steps: 2,
+        total_steps: 2,
+        staff: None,
+    });
+    Ok(())
 }
 
 /// Recognize a page, reporting progress synchronously before each pipeline stage.

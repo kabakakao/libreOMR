@@ -60,6 +60,8 @@ are required. See [Screenshots](../assets/screenshots/README.md) for captures.
   are generated from the bundled Bravura font using `ab_glyph`.
 - `src/app.rs`: native `eframe/egui` UI, background processing, image overlay,
   inspector, undo/redo and local project files.
+- `src/app/dialogs.rs`: asynchronous native file and confirmation dialogs,
+  attached to the main window, with continuations polled by the UI.
 - `src/app/problems.rs`: cached export diagnostics and navigation to corrections.
 - `src/i18n.rs` and `locales/*.json`: embedded translations, locale resolution,
   English fallback and named-placeholder substitution.
@@ -86,6 +88,26 @@ This separation allows a future Rust-compatible model runner, such as ONNX,
 to replace heuristic recognition without rewriting the correction editor.
 Model, vocabulary, license and dataset must be evaluated first. No model weights
 are currently included.
+
+Native dialogs must not block inside an `eframe` update. On macOS, synchronous
+`rfd` dialogs start a nested AppKit event loop that can re-enter `winit` and abort
+the process. Use parented async dialogs, retain their futures across frames and
+wake the UI when an answer arrives. While a dialog is pending, editing and other
+dialog requests stay blocked; background processing and painting continue.
+`cargo test --profile ci --locked --bin libreomr app::dialogs::tests` checks
+delayed answers, cancellation, discard confirmation, saving and exporting.
+For native macOS validation, leave Open and Save panels open, resize them and
+move a Finder file over the main window and panel. Check both selection and
+cancellation, then repeat with unsaved changes and when closing the window.
+
+`RecognitionOptions::default()` skips lyric proposals and scanned text OCR.
+The desktop persists the opt-in as `recognize_lyrics` in user settings; older
+settings default to off. Positioned PDF text still supplies source text and part
+names. `recognize_with_text` remains an explicit opt-in for library callers.
+The separate `recognize_lyrics` pass works on existing note anchors and fills
+only unoccupied note/verse/placement slots. The app applies its result as one
+undo step without replacing page state or notation corrections. It never
+straightens the image again, so existing anchors retain their coordinates.
 
 The unmodified Bravura font comes from
 [steinbergmedia/bravura, commit 37b1943](https://github.com/steinbergmedia/bravura/tree/37b194378b710cc40e406ab6c4b07608bb9548ae)

@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod bow_tests;
+mod dialogs;
 #[cfg(test)]
 mod multiselect_tests;
 mod problems;
@@ -12,6 +13,7 @@ use std::{
     sync::mpsc,
 };
 
+use dialogs::{DiscardAction, Request as DialogRequest};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2, emath::GuiRounding};
 use egui_phosphor::regular as icons;
 use image::{DynamicImage, GrayImage, ImageFormat};
@@ -132,6 +134,7 @@ enum JobMode {
     ReplaceDocument,
     AppendPages,
     ReplacePage,
+    AddLyrics,
 }
 
 enum JobEvent {
@@ -153,6 +156,7 @@ struct PendingJob {
 struct JobReporter {
     sender: mpsc::Sender<JobEvent>,
     context: egui::Context,
+    options: recognition::RecognitionOptions,
 }
 
 impl JobReporter {
@@ -180,7 +184,7 @@ impl JobReporter {
         text: Vec<libreomr::model::TextGlyph>,
     ) -> Result<Score, String> {
         self.send(JobEvent::Image(image.clone()));
-        recognition::recognize_with_text(image, text, |progress| {
+        recognition::recognize_with_options(image, text, self.options, |progress| {
             self.send(JobEvent::Progress(progress))
         })
     }
@@ -325,6 +329,8 @@ pub struct App {
     show_preview: bool,
     only_current_staff: bool,
     pending: Option<PendingJob>,
+    dialog: Option<dialogs::Dialog>,
+    close_confirmed: bool,
     import_queue: VecDeque<QueuedImport>,
     running_import: Option<RunningImport>,
     discovery: Option<RunningDiscovery>,
@@ -564,6 +570,9 @@ impl App {
         let reporter = JobReporter {
             sender,
             context: context.clone(),
+            options: recognition::RecognitionOptions {
+                lyrics: self.settings.recognize_lyrics,
+            },
         };
         self.running_import = Some(RunningImport {
             page_id: queued.page_id,
@@ -721,6 +730,17 @@ impl App {
     }
 
     fn apply_loaded(&mut self, loaded: Loaded, mode: JobMode) {
+        if matches!(mode, JobMode::AddLyrics) {
+            let score = loaded.pages.into_iter().next().expect("lyric result").score;
+            if self.page.score.lyrics != score.lyrics
+                || self.page.score.source_text != score.source_text
+            {
+                self.snapshot();
+                self.page.score.lyrics = score.lyrics;
+                self.page.score.source_text = score.source_text;
+            }
+            return;
+        }
         self.problems.invalidate();
         self.reveal_tab = true;
         let mut pages: Vec<_> = loaded
@@ -758,6 +778,7 @@ impl App {
                 self.dirty = true;
                 self.problems.invalidate();
             }
+            JobMode::AddLyrics => unreachable!("lyrics handled above"),
         }
     }
 
@@ -1833,6 +1854,8 @@ impl App {
             show_preview: true,
             only_current_staff: false,
             pending: None,
+            dialog: None,
+            close_confirmed: false,
             import_queue: VecDeque::new(),
             running_import: None,
             discovery: None,
@@ -1963,6 +1986,9 @@ impl App {
         let reporter = JobReporter {
             sender,
             context: context.clone(),
+            options: recognition::RecognitionOptions {
+                lyrics: self.settings.recognize_lyrics,
+            },
         };
         self.problems.invalidate();
         self.pending = Some(PendingJob {
@@ -2014,15 +2040,22 @@ impl App {
             Ok(loaded) => {
                 self.apply_loaded(loaded, mode);
                 self.set_texture(context);
-                self.status = i18n::format(
-                    "{0} staves, {1} notes, {2} rests, {3} barlines",
-                    &[
-                        ("0", format!("{}", self.page.score.staves.len())),
-                        ("1", format!("{}", self.page.score.notes.len())),
-                        ("2", format!("{}", self.page.score.rests.len())),
-                        ("3", format!("{}", self.page.score.barlines.len())),
-                    ],
-                );
+                self.status = if matches!(mode, JobMode::AddLyrics) {
+                    i18n::format(
+                        "Lyrics on this page: {0} syllables",
+                        &[("0", self.page.score.lyrics.len().to_string())],
+                    )
+                } else {
+                    i18n::format(
+                        "{0} staves, {1} notes, {2} rests, {3} barlines",
+                        &[
+                            ("0", format!("{}", self.page.score.staves.len())),
+                            ("1", format!("{}", self.page.score.notes.len())),
+                            ("2", format!("{}", self.page.score.rests.len())),
+                            ("3", format!("{}", self.page.score.barlines.len())),
+                        ],
+                    )
+                };
             }
             Err(error) => {
                 self.set_texture(context);
@@ -2032,14 +2065,19 @@ impl App {
         }
     }
 
-    fn confirm_discard(&self) -> bool {
-        !self.dirty
-            || rfd::MessageDialog::new()
-                .set_title(i18n::tr("Unsaved changes"))
-                .set_description(i18n::tr("Discard changes?"))
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show()
-                == rfd::MessageDialogResult::Yes
+    fn recognize_page_lyrics(&mut self, context: &egui::Context) {
+        if self.page_busy() || self.page.score.notes.is_empty() {
+            return;
+        }
+        let image = self.page.image.clone();
+        let name = self.page.name.clone();
+        let mut score = self.page.score.clone();
+        self.start_job(context, JobMode::AddLyrics, move |reporter| {
+            recognition::recognize_lyrics(&image, &mut score, |progress| {
+                reporter.send(JobEvent::Progress(progress));
+            })?;
+            Ok(Loaded::single(image, score, name))
+        });
     }
 
     fn snapshot(&mut self) {
@@ -2087,35 +2125,11 @@ impl App {
     }
 
     fn open_image(&mut self, context: &egui::Context) {
-        if self.confirm_discard() {
-            self.pick_images(context, JobMode::ReplaceDocument);
-        }
+        self.confirm_discard(context, DiscardAction::OpenImages);
     }
 
-    fn add_images(&mut self, context: &egui::Context) {
-        self.pick_images(context, JobMode::AppendPages);
-    }
-
-    fn pick_images(&mut self, context: &egui::Context, mode: JobMode) {
-        let Some(paths) = rfd::FileDialog::new()
-            .set_title(if matches!(mode, JobMode::AppendPages) {
-                i18n::tr("Add pages")
-            } else {
-                i18n::tr("Open images and documents")
-            })
-            .add_filter(
-                i18n::tr("Score images and documents"),
-                &["pdf", "png", "jpg", "jpeg", "tif", "tiff", "bmp"],
-            )
-            .pick_files()
-        else {
-            return;
-        };
-        if paths.is_empty() {
-            return;
-        }
-        self.queue_images(paths, mode);
-        self.start_next_import(context);
+    fn add_images(&mut self, _context: &egui::Context) {
+        self.request_dialog(DialogRequest::Images(JobMode::AppendPages));
     }
 
     #[cfg(test)]
@@ -2448,19 +2462,7 @@ impl App {
     }
 
     fn open_project(&mut self, context: &egui::Context) {
-        if !self.confirm_discard() {
-            return;
-        }
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(i18n::tr("libreOMR project"), &["json"])
-            .pick_file()
-        else {
-            return;
-        };
-        self.start_job(context, JobMode::ReplaceDocument, move |reporter| {
-            reporter.send(JobEvent::Status(i18n::tr("Load project")));
-            Self::read_project(&path)
-        });
+        self.confirm_discard(context, DiscardAction::OpenProject);
     }
 
     fn read_project(path: &std::path::Path) -> Result<Loaded, String> {
@@ -2534,15 +2536,17 @@ impl App {
             self.status_error = true;
             return;
         }
-        let path = self.project_path.clone().or_else(|| {
-            rfd::FileDialog::new()
-                .add_filter(i18n::tr("libreOMR project"), &["json"])
-                .set_file_name("score.libreomr.json")
-                .save_file()
-        });
-        let Some(path) = path else {
+        if self.dialog.is_some() {
             return;
-        };
+        }
+        if let Some(path) = self.project_path.clone() {
+            self.save_project_to(path);
+        } else {
+            self.request_dialog(DialogRequest::SaveProject);
+        }
+    }
+
+    fn save_project_to(&mut self, path: PathBuf) {
         let result = (|| -> Result<(), String> {
             let project = self.project_document()?;
             let bytes = serde_json::to_vec(&project).map_err(|error| error.to_string())?;
@@ -2611,17 +2615,10 @@ impl App {
     }
 
     fn export_musicxml(&mut self) {
-        let filename = std::path::Path::new(&self.page_at(0).name)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("score");
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("MusicXML", &["musicxml", "xml"])
-            .set_file_name(format!("{filename}.musicxml"))
-            .save_file()
-        else {
-            return;
-        };
+        self.request_dialog(DialogRequest::ExportMusicxml);
+    }
+
+    fn export_musicxml_to(&mut self, path: PathBuf) {
         match self.write_musicxml_to(&path) {
             Ok(warnings) => {
                 self.status_error = false;
@@ -2699,7 +2696,7 @@ impl App {
     }
 
     fn shortcuts(&mut self, context: &egui::Context) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.dialog.is_some() {
             return;
         }
         let shortcut = |key, modifiers| {
@@ -3155,38 +3152,30 @@ impl App {
                             ui.separator();
                             if ui
                                 .add_enabled(
+                                    !self.page_busy() && !self.page.score.notes.is_empty(),
+                                    egui::Button::new(i18n::tr("Recognize lyrics on this page")),
+                                )
+                                .on_hover_text(i18n::tr(
+                                    "Add lyric proposals while keeping note corrections and existing lyrics. Can be undone.",
+                                ))
+                                .clicked()
+                            {
+                                ui.close();
+                                self.recognize_page_lyrics(context);
+                            }
+                            if ui
+                                .add_enabled(
                                     !self.page_busy(),
                                     egui::Button::new(i18n::tr("Recognize again")),
                                 )
                                 .clicked()
-                                && self.confirm_discard()
                             {
                                 ui.close();
-                                let image = self.page.image.clone();
-                                let name = self.page.name.clone();
-                                let text = self.page.score.source_text.clone();
-                                self.start_job(context, JobMode::ReplacePage, move |reporter| {
-                                    let image = if text.is_empty() {
-                                        reporter.straighten(image)
-                                    } else {
-                                        image
-                                    };
-                                    let score = reporter.recognize_with_text(&image, text)?;
-                                    Ok(Loaded::single(image, score, name))
-                                });
+                                self.confirm_discard(context, DiscardAction::RecognizeAgain);
                             }
-                            if ui.button(i18n::tr("Load demo")).clicked() && self.confirm_discard()
-                            {
+                            if ui.button(i18n::tr("Load demo")).clicked() {
                                 ui.close();
-                                self.start_job(context, JobMode::ReplaceDocument, |reporter| {
-                                    let image = recognition::demo_image();
-                                    let score = reporter.recognize(&image);
-                                    Ok(Loaded::single(
-                                        image,
-                                        score,
-                                        i18n::tr("Demonstration").into(),
-                                    ))
-                                });
+                                self.confirm_discard(context, DiscardAction::LoadDemo);
                             }
                         });
                     });
@@ -5833,12 +5822,17 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
+        self.poll_dialog(context);
         self.poll_job(context);
         self.poll_imports(context);
         self.shortcuts(context);
-        if context.input(|input| input.viewport().close_requested()) && !self.confirm_discard() {
+        if context.input(|input| input.viewport().close_requested())
+            && !self.close_confirmed
+            && (self.dirty || self.dialog.is_some())
+        {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_discard(context, DiscardAction::Close);
         }
         self.toolbar(context);
         self.page_tabs(context);
@@ -5877,6 +5871,7 @@ impl eframe::App for App {
         if self.problems.needs_refresh() && self.pending.is_none() {
             context.request_repaint();
         }
+        self.show_dialog(context, frame);
         #[cfg(feature = "ui-screenshot")]
         crate::screenshot::capture(context);
     }
@@ -7913,6 +7908,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn separate_lyric_job_preserves_page_and_corrections_and_supports_undo() {
+        let context = egui::Context::default();
+        let mut app = demo_app();
+        app.project_path = Some(PathBuf::from("saved.libreomr.json"));
+        app.page.zoom = 1.5;
+        app.page.score.notes[0].dots = 2;
+        app.page.score.notes[0].confirmed = true;
+        let note = &app.page.score.notes[0];
+        let baseline = app.page.score.staves[note.staff].lines[4] + 36.0;
+        app.page.score.source_text.push(libreomr::model::TextGlyph {
+            text: "Hallo".into(),
+            baseline,
+            bounds: libreomr::model::SymbolBounds {
+                left: note.x - 10.0,
+                right: note.x + 10.0,
+                top: baseline - 12.0,
+                bottom: baseline,
+            },
+        });
+        app.select_object(Some(Object::Note(0)));
+        let before = serde_json::to_value(&app.page.score).unwrap();
+        let page_id = app.page.id;
+        app.recognize_page_lyrics(&context);
+        assert!(app.pending.is_some());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.pending.is_some() {
+            assert!(std::time::Instant::now() < deadline, "lyric job timed out");
+            app.poll_job(&context);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.status_error, "{}", app.status);
+        assert_eq!(app.page.score.lyrics.len(), 1);
+        assert_eq!(app.page.score.lyrics[0].text, "Hallo");
+        let after = serde_json::to_value(&app.page.score).unwrap();
+        for key in before
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|key| *key != "lyrics")
+        {
+            assert_eq!(before[key], after[key], "{key}");
+        }
+        assert_eq!(app.page.id, page_id);
+        assert_eq!(app.page.zoom, 1.5);
+        assert_eq!(app.page.selected, Some(0));
+        assert_eq!(app.project_path, Some(PathBuf::from("saved.libreomr.json")));
+        assert_eq!(app.page.undo.len(), 1);
+        assert!(app.dirty);
+        app.undo();
+        assert_eq!(serde_json::to_value(&app.page.score).unwrap(), before);
+        app.redo();
+        assert_eq!(serde_json::to_value(&app.page.score).unwrap(), after);
+        // Applying the same proposals again must not add an empty undo step.
+        app.apply_loaded(
+            Loaded::single(
+                app.page.image.clone(),
+                app.page.score.clone(),
+                "test".into(),
+            ),
+            JobMode::AddLyrics,
+        );
+        assert_eq!(app.page.undo.len(), 1);
+    }
+
     pub(super) fn demo_app() -> App {
         let image = recognition::demo_image();
         App {
@@ -7956,6 +8016,8 @@ mod tests {
             show_preview: true,
             only_current_staff: false,
             pending: None,
+            dialog: None,
+            close_confirmed: false,
             import_queue: VecDeque::new(),
             running_import: None,
             discovery: None,
@@ -8766,6 +8828,7 @@ mod tests {
         let reporter = JobReporter {
             sender,
             context: egui::Context::default(),
+            options: recognition::RecognitionOptions::default(),
         };
         let loaded = App::load_image(paths[0].clone(), &reporter).unwrap();
         assert_eq!(loaded.pages[0].name, "two.png");

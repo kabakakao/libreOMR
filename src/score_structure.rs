@@ -341,8 +341,13 @@ fn footer_top(score: &Score) -> f32 {
 }
 
 pub fn attach_text(score: &mut Score, text: Vec<TextGlyph>) {
+    set_source_text(score, text);
+    attach_lyrics(score);
+}
+
+/// Retain positioned text and part names without interpreting it as lyrics.
+pub fn set_source_text(score: &mut Score, text: Vec<TextGlyph>) {
     score.source_text = text;
-    score.lyrics.clear();
     // Read part names left of the first system. Later systems use the same part ID.
     let mut names = std::collections::HashMap::new();
     for assignment in &score.staff_assignments {
@@ -370,6 +375,11 @@ pub fn attach_text(score: &mut Score, text: Vec<TextGlyph>) {
             assignment.name = name.clone();
         }
     }
+}
+
+/// Replace lyric proposals using the retained source text.
+pub fn attach_lyrics(score: &mut Score) {
+    score.lyrics.clear();
     let footer_top = footer_top(score);
     let mut consumed = std::collections::HashSet::new();
     for placement in [LyricPlacement::Below, LyricPlacement::Above] {

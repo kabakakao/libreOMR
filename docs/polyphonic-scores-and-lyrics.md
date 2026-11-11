@@ -139,6 +139,12 @@ preview/editor regressions, packaging tests and Clippy.
 
 Build/run the desktop app normally and open the PDF again. Previously saved
 recognition results do not acquire the new proposals until re-recognized.
+Lyric recognition is now off by default. Use **File > Recognize lyrics on this
+page** for a separate, undoable pass that preserves notation corrections and
+existing lyrics, or enable **Recognize lyrics automatically** in Settings for
+future imports and full re-recognition. Switching it off leaves saved lyrics
+intact. PDF source text and part names remain available without lyric assignment;
+scans skip text OCR while the option is off.
 Select a note to open Details; its lyrics are below the note controls. The
 preview fits the score to the available width. Its height can overflow. Drag
 the panel divider to give it more room, or use its plus/minus buttons for
@@ -154,13 +160,15 @@ when an older project is opened.
 For a reproducible headless import with the same text/recognition pipeline:
 
 ```sh
-cargo run --profile ci --locked --example inspect_score -- INPUT.pdf local/inspection
+cargo run --profile ci --locked --example inspect_score -- INPUT.pdf local/inspection --lyrics
 ```
 
 The output directory contains `score.libreomr.json`, `score.musicxml` and
 `warnings.txt`. Open the generated project in the app to inspect the result
 without repeating recognition. Output may contain private score content; keep
 it under `local/` rather than adding it to public fixtures.
+Omit `--lyrics` to skip lyric proposals and scanned text OCR, matching the
+desktop default.
 
 Tests include synthetic multi-part/lyric examples and an in-memory PDF with
 German text and page rotation:

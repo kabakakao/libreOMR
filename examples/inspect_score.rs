@@ -7,12 +7,23 @@ use libreomr::{
 use std::{io::Cursor, path::PathBuf};
 
 fn main() -> Result<(), String> {
-    let mut args = std::env::args_os().skip(1);
+    let mut lyrics = false;
+    let mut args = std::env::args_os().skip(1).filter(|arg| {
+        if arg == "--lyrics" {
+            lyrics = true;
+            false
+        } else {
+            true
+        }
+    });
     let path = PathBuf::from(
         args.next()
-            .ok_or("Usage: inspect_score INPUT [OUTPUT_DIRECTORY]")?,
+            .ok_or("Usage: inspect_score INPUT [OUTPUT_DIRECTORY] [--lyrics]")?,
     );
     let output = PathBuf::from(args.next().unwrap_or_else(|| "local/inspection".into()));
+    if args.next().is_some() {
+        return Err("Usage: inspect_score INPUT [OUTPUT_DIRECTORY] [--lyrics]".into());
+    }
     std::fs::create_dir_all(&output).map_err(|e| e.to_string())?;
     let mut project = ProjectDocument {
         version: 2,
@@ -34,11 +45,16 @@ fn main() -> Result<(), String> {
         } else {
             image
         };
-        let mut score = recognition::recognize_with_text(&image, text, |progress| {
-            if progress.staff.is_none() {
-                eprintln!("Page {}: {}", index + 1, progress.stage);
-            }
-        })?;
+        let mut score = recognition::recognize_with_options(
+            &image,
+            text,
+            recognition::RecognitionOptions { lyrics },
+            |progress| {
+                if progress.staff.is_none() {
+                    eprintln!("Page {}: {}", index + 1, progress.stage);
+                }
+            },
+        )?;
         if let Some(previous) = project.pages.last() {
             score.inherit_part_headers(&previous.score);
         }

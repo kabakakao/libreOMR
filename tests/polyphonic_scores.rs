@@ -1,5 +1,135 @@
 use libreomr::{model::*, musicxml, score_structure};
 
+#[test]
+fn lyric_recognition_requires_opt_in_and_retains_pdf_text_when_disabled() {
+    use libreomr::recognition::{self, RecognitionOptions};
+    let image = recognition::demo_image();
+    let text = vec![TextGlyph {
+        text: "Hallo".into(),
+        baseline: 200.0,
+        bounds: SymbolBounds {
+            left: 220.0,
+            right: 240.0,
+            top: 188.0,
+            bottom: 200.0,
+        },
+    }];
+    let mut default_stages = Vec::new();
+    let disabled = recognition::recognize_with_options(
+        &image,
+        text.clone(),
+        RecognitionOptions::default(),
+        |step| default_stages.push(step.stage),
+    )
+    .unwrap();
+    assert!(!disabled.notes.is_empty());
+    assert!(disabled.lyrics.is_empty());
+    assert_eq!(disabled.source_text, text);
+    assert!(!default_stages.contains(&"Recognize scanned text"));
+    assert!(!default_stages.contains(&"Assign lyrics to notes"));
+    let enabled = recognition::recognize_with_options(
+        &image,
+        text,
+        RecognitionOptions { lyrics: true },
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(enabled.lyrics.len(), 1);
+    assert_eq!(enabled.lyrics[0].text, "Hallo");
+    assert_eq!(
+        serde_json::to_value(&enabled.notes).unwrap(),
+        serde_json::to_value(&disabled.notes).unwrap()
+    );
+
+    // Empty source text must also skip OCR by default (the usual scan path).
+    let mut stages = Vec::new();
+    let scan = recognition::recognize_with_options(
+        &image::GrayImage::from_pixel(80, 80, image::Luma([255])),
+        vec![],
+        RecognitionOptions::default(),
+        |step| stages.push(step.stage),
+    )
+    .unwrap();
+    assert!(scan.source_text.is_empty());
+    assert!(scan.lyrics.is_empty());
+    assert!(!stages.contains(&"Recognize scanned text"));
+}
+
+#[test]
+fn separate_lyric_pass_keeps_corrections_and_existing_syllables_on_repeated_runs() {
+    let mut score = score();
+    score.notes[0].confirmed = true;
+    score.notes[0].dots = 1;
+    score.source_text = [100.0, 220.0]
+        .into_iter()
+        .zip(["Hallo", "Welt"])
+        .map(|(x, word)| TextGlyph {
+            text: word.into(),
+            baseline: 90.0,
+            bounds: SymbolBounds {
+                left: x - 10.0,
+                right: x + 10.0,
+                top: 80.0,
+                bottom: 90.0,
+            },
+        })
+        .collect();
+    score.lyrics.push(Lyric {
+        note: 0,
+        verse: 1,
+        placement: LyricPlacement::Below,
+        verse_label: Some("1.".into()),
+        text: "Korrektur".into(),
+        syllabic: Syllabic::Begin,
+        extend: true,
+        confirmed: false,
+        bounds: None,
+    });
+    let before = serde_json::to_value(&score).unwrap();
+    // Retained PDF text makes image OCR unnecessary, even on an empty image.
+    libreomr::recognition::recognize_lyrics(&image::GrayImage::new(1, 1), &mut score, |_| {})
+        .unwrap();
+    assert_eq!(score.lyrics.len(), 2);
+    assert_eq!(
+        serde_json::to_value(&score.lyrics[0]).unwrap(),
+        before["lyrics"][0]
+    );
+    assert_eq!(score.lyrics[1].text, "Welt");
+    let after = serde_json::to_value(&score).unwrap();
+    for key in before
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|key| *key != "lyrics")
+    {
+        assert_eq!(before[key], after[key], "{key}");
+    }
+    score.validate().unwrap();
+    libreomr::recognition::recognize_lyrics(&image::GrayImage::new(1, 1), &mut score, |_| {})
+        .unwrap();
+    assert_eq!(serde_json::to_value(&score).unwrap(), after);
+}
+
+#[test]
+fn retaining_source_text_reads_part_names_without_creating_lyrics() {
+    let mut score = score();
+    let text = vec![TextGlyph {
+        text: "Sopran".into(),
+        baseline: 50.0,
+        bounds: SymbolBounds {
+            left: 0.0,
+            right: 15.0,
+            top: 40.0,
+            bottom: 50.0,
+        },
+    }];
+    score_structure::set_source_text(&mut score, text.clone());
+    assert_eq!(score.source_text, text);
+    assert!(score.lyrics.is_empty());
+    assert_eq!(score.staff_assignments[0].name, "Sopran");
+    assert_eq!(score.staff_assignments[2].name, "Sopran");
+}
+
 fn staff(top: f32, clef: Clef) -> Staff {
     Staff {
         lines: [top, top + 10.0, top + 20.0, top + 30.0, top + 40.0],

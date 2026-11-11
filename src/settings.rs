@@ -39,6 +39,7 @@ pub enum Theme {
 pub struct Settings {
     pub language: LanguagePreference,
     pub theme: Theme,
+    pub recognize_lyrics: bool,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -145,6 +146,14 @@ impl Settings {
                     ui.selectable_value(&mut self.theme, Theme::Dark, i18n::tr("Dark"));
                 });
                 ui.add_space(8.0);
+                ui.checkbox(
+                    &mut self.recognize_lyrics,
+                    i18n::tr("Recognize lyrics automatically"),
+                )
+                .on_hover_text(i18n::tr(
+                    "Applies to future imports and Recognize again. You can also recognize lyrics separately for the current page from File.",
+                ));
+                ui.add_space(8.0);
                 ui.weak(i18n::tr("Settings are saved automatically."));
             });
         *self != previous
@@ -160,6 +169,7 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.theme, Theme::System);
         assert_eq!(settings.language, LanguagePreference::System);
+        assert!(!settings.recognize_lyrics);
         assert_eq!(settings.language.resolve(Some("de-AT")), Language::German);
         assert_eq!(settings.language.resolve(Some("en-US")), Language::English);
         assert_eq!(settings.language.resolve(Some("ja-JP")), Language::English);
@@ -182,6 +192,7 @@ mod tests {
         let settings = Settings {
             language: LanguagePreference::English,
             theme: Theme::Dark,
+            recognize_lyrics: true,
         };
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), settings);
@@ -191,6 +202,7 @@ mod tests {
         assert_eq!(Settings::load_from(&path), Settings::default());
         std::fs::write(&path, r#"{"theme":"light"}"#).unwrap();
         assert_eq!(Settings::load_from(&path).theme, Theme::Light);
+        assert!(!Settings::load_from(&path).recognize_lyrics);
         assert_eq!(
             Settings::load_from(&path).language,
             LanguagePreference::System
@@ -251,6 +263,20 @@ mod tests {
             let context = egui::Context::default();
             crate::theme::configure(&context);
             let mut settings = Settings::default();
+            click(
+                &mut settings,
+                &context,
+                size,
+                i18n::tr("Recognize lyrics automatically"),
+            );
+            assert!(settings.recognize_lyrics);
+            click(
+                &mut settings,
+                &context,
+                size,
+                i18n::tr("Recognize lyrics automatically"),
+            );
+            assert!(!settings.recognize_lyrics);
             for (label, theme) in [
                 ("Dark", Theme::Dark),
                 ("Light", Theme::Light),

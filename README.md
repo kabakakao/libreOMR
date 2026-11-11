@@ -17,7 +17,7 @@ templates. Results require musical review and correction.
 - Import PDF, PNG, JPEG, TIFF and BMP, including multipage PDFs and TIFFs.
 - Recognize and edit notes, rests, clefs, accidentals and time signatures.
 - Group bracketed systems into separate parts continuing across pages.
-- Recognize lyrics from typeset PDFs and scans using bundled offline Rust OCR.
+- Optionally recognize lyrics from typeset PDFs and scans using bundled offline Rust OCR.
   Edit verses and syllables above or below staves, and include them in the
   preview, saved projects and MusicXML export.
 - Review and add articulations, dynamics, slurs, ties and repeat marks.
@@ -243,6 +243,17 @@ the original image files are no longer needed.
 
 **Recognize again** replaces the active page's proposals and corrections. Save
 the current state first if you need to keep it.
+
+Lyric recognition is **off by default**. Use **File > Recognize lyrics on this
+page** to add lyric proposals after recognizing the notes. This keeps note
+corrections and existing lyrics, and can be undone in one step. Text from PDF
+pages is retained even when lyric recognition is off; scanned text OCR runs
+only when requested. Existing projects keep their saved lyrics.
+
+To include lyrics in future imports and **Recognize again**, enable
+**Recognize lyrics automatically** in **Settings**. Disabling the setting does
+not remove lyrics already in the project. Lyric proposals can misinterpret
+performance directions or music symbols and still need review.
 
 ### 5. Export MusicXML
 
