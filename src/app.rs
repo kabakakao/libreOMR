@@ -3,6 +3,7 @@ mod bow_tests;
 mod dialogs;
 #[cfg(test)]
 mod multiselect_tests;
+mod page_texture;
 #[cfg(test)]
 mod performance_tests;
 mod problems;
@@ -21,11 +22,13 @@ use egui_phosphor::regular as icons;
 #[cfg(test)]
 use image::{DynamicImage, ImageFormat};
 use image::{GrayImage, ImageEncoder};
+#[cfg(test)]
+use libreomr::image_import::decode_image;
 use libreomr::{
     diagnostics::{self, Issue, Object, Severity},
     document_import::{DocumentPage, open_document},
     i18n,
-    image_import::decode_image,
+    input::{self, InputKind, LoadedPage},
     model::{
         Articulation, Barline, BarlineKind, BeamState, Clef, Duration, Dynamic, DynamicKind,
         KeyChange, KeySignature, ProjectDocument, ProjectPage, RepeatMark, RepeatMarkKind, Score,
@@ -33,6 +36,7 @@ use libreomr::{
     },
     musicxml, recognition,
 };
+use page_texture::PageTexture;
 
 #[derive(Clone, Copy)]
 enum Insert {
@@ -113,12 +117,6 @@ struct ObjectDrag {
     score: Score,
 }
 
-struct LoadedPage {
-    image: GrayImage,
-    score: Score,
-    name: String,
-}
-
 struct Loaded {
     pages: Vec<LoadedPage>,
     path: Option<PathBuf>,
@@ -183,8 +181,7 @@ struct PendingJob {
     mode: JobMode,
     receiver: mpsc::Receiver<JobEvent>,
     progress: Option<recognition::RecognitionProgress>,
-    image_size: Option<Vec2>,
-    texture: Option<egui::TextureHandle>,
+    texture: PageTexture,
 }
 
 struct JobReporter {
@@ -303,7 +300,7 @@ enum InspectorSection {
 struct PageState {
     image: GrayImage,
     import_image_size: Option<Vec2>,
-    texture: Option<egui::TextureHandle>,
+    texture: PageTexture,
     score: Score,
     selected: Option<usize>,
     selected_rest: Option<usize>,
@@ -656,12 +653,30 @@ impl App {
                     JobEvent::Image(preview) => {
                         page.image = preview.image;
                         page.import_image_size = Some(preview.size);
-                        page.texture = None;
+                        page.texture.invalidate();
                     }
                     JobEvent::Finished(result) => match *result {
                         Ok(mut loaded) => {
                             let source = page.source.take();
-                            *page = PageState::loaded(loaded.pages.remove(0), id);
+                            let loaded = loaded.pages.remove(0);
+                            let size = page.import_image_size.unwrap_or_else(|| {
+                                Vec2::new(page.image.width() as f32, page.image.height() as f32)
+                            });
+                            let texture = (size
+                                == Vec2::new(
+                                    loaded.image.width() as f32,
+                                    loaded.image.height() as f32,
+                                ))
+                            .then(|| std::mem::take(&mut page.texture));
+                            *page = PageState::loaded(loaded, id);
+                            if let Some(mut texture) = texture {
+                                // Keep the progress image visible while preparing
+                                // the sharper preview of the completed page.
+                                if texture.is_thumbnail() {
+                                    texture.invalidate();
+                                }
+                                page.texture = texture;
+                            }
                             page.source = source;
                         }
                         Err(error) => page.import = ImportState::Failed(error),
@@ -746,7 +761,7 @@ impl App {
         let next = self.pages[index].take().expect("inactive page");
         // A full-resolution RGBA texture costs four times the grayscale page.
         // Only the active page needs GPU resources; recreate them on demand.
-        self.page.texture = None;
+        self.page.texture = PageTexture::default();
         self.page.preview.release_render_cache();
         self.pages[self.active_page] = Some(std::mem::replace(&mut self.page, next));
         self.active_page = index;
@@ -1880,7 +1895,7 @@ impl App {
             .map(|(index, _)| index)
     }
 
-    pub fn new(context: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(context: &eframe::CreationContext<'_>, input: Option<(PathBuf, InputKind)>) -> Self {
         Self::configure_style(&context.egui_ctx);
         let settings = crate::settings::Settings::load();
         settings.apply(&context.egui_ctx);
@@ -1915,7 +1930,23 @@ impl App {
             status: String::new(),
             status_error: false,
         };
-        app.set_texture(&context.egui_ctx);
+        if let Some((path, kind)) = input {
+            match kind {
+                InputKind::Project => app.start_job(
+                    &context.egui_ctx,
+                    JobMode::ReplaceDocument,
+                    move |reporter| {
+                        reporter.send(JobEvent::Status(i18n::tr("Load project")));
+                        Self::read_project(&path)
+                    },
+                ),
+                InputKind::Sheet => {
+                    app.queue_images(vec![path], JobMode::ReplaceDocument);
+                    app.start_next_import(&context.egui_ctx);
+                }
+            }
+            return app;
+        }
         if cfg!(feature = "ui-screenshot") && std::env::var_os("LIBREOMR_SCREENSHOT_TO").is_some() {
             let language =
                 std::env::var("LIBREOMR_SCREENSHOT_LANGUAGE").unwrap_or_else(|_| "en".into());
@@ -2017,14 +2048,18 @@ impl App {
     }
 
     fn set_texture(&mut self, context: &egui::Context) {
-        self.page.texture = (self.page.image.width() > 0 && self.page.image.height() > 0)
-            .then(|| Self::image_texture(context, &self.page.image));
-    }
-
-    fn image_texture(context: &egui::Context, image: &GrayImage) -> egui::TextureHandle {
-        let size = [image.width() as usize, image.height() as usize];
-        let pixels = egui::ColorImage::from_gray(size, image.as_raw());
-        context.load_texture("score", pixels, egui::TextureOptions::LINEAR)
+        if self.page.image.width() > 0
+            && self.page.image.height() > 0
+            && !self.page.texture.is_requested()
+        {
+            if let Some(size) = self.page.import_image_size {
+                self.page
+                    .texture
+                    .request_sized(context, self.page.image.clone(), size);
+            } else {
+                self.page.texture.request(context, self.page.image.clone());
+            }
+        }
     }
 
     fn start_job(
@@ -2047,8 +2082,7 @@ impl App {
             mode,
             receiver,
             progress: None,
-            image_size: None,
-            texture: None,
+            texture: PageTexture::default(),
         });
         self.page.canvas_context = None;
         self.page.object_drag = None;
@@ -2076,8 +2110,9 @@ impl App {
                     pending.progress = Some(progress);
                 }
                 Ok(JobEvent::Image(preview)) => {
-                    pending.image_size = Some(preview.size);
-                    pending.texture = Some(Self::image_texture(context, &preview.image));
+                    pending
+                        .texture
+                        .request_sized(context, preview.image, preview.size);
                 }
                 Ok(JobEvent::Finished(result)) => break *result,
                 Err(mpsc::TryRecvError::Empty) => return,
@@ -2086,12 +2121,22 @@ impl App {
                 }
             }
         };
-        let mode = self.pending.take().expect("finished job").mode;
+        let pending = self.pending.take().expect("finished job");
         match result {
             Ok(loaded) => {
-                self.apply_loaded(loaded, mode);
+                self.apply_loaded(loaded, pending.mode);
+                let image_size = Vec2::new(
+                    self.page.image.width() as f32,
+                    self.page.image.height() as f32,
+                );
+                if pending.texture.requested_size() == Some(image_size) {
+                    self.page.texture = pending.texture;
+                    if self.page.texture.is_thumbnail() {
+                        self.page.texture.invalidate();
+                    }
+                }
                 self.set_texture(context);
-                self.status = if matches!(mode, JobMode::AddLyrics) {
+                self.status = if matches!(pending.mode, JobMode::AddLyrics) {
                     i18n::format(
                         "Lyrics on this page: {0} syllables",
                         &[("0", self.page.score.lyrics.len().to_string())],
@@ -2520,39 +2565,8 @@ impl App {
     }
 
     fn read_project(path: &std::path::Path) -> Result<Loaded, String> {
-        if std::fs::metadata(path)
-            .map_err(|error| error.to_string())?
-            .len()
-            > 256 * 1024 * 1024
-        {
-            return Err(i18n::tr("Project is larger than 256 MiB.").into());
-        }
-        let project =
-            ProjectDocument::from_json(&std::fs::read(path).map_err(|error| error.to_string())?)?;
-        let mut pages = Vec::with_capacity(project.pages.len());
-        for (index, page) in project.pages.into_iter().enumerate() {
-            let image = decode_image(
-                image::ImageReader::new(Cursor::new(page.image_png))
-                    .with_guessed_format()
-                    .map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| {
-                i18n::format(
-                    "Page {0}: {error}",
-                    &[
-                        ("0", format!("{}", index + 1)),
-                        ("error", error.to_string()),
-                    ],
-                )
-            })?;
-            pages.push(LoadedPage {
-                image,
-                score: page.score,
-                name: page.image_name,
-            });
-        }
         Ok(Loaded {
-            pages,
+            pages: input::read_project(path)?,
             path: Some(path.to_path_buf()),
         })
     }
@@ -2655,22 +2669,7 @@ impl App {
         let scores: Vec<_> = (0..self.pages.len())
             .map(|index| &self.page_at(index).score)
             .collect();
-        let export = musicxml::export_pages(&scores, title)?;
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(std::path::Path::new("."));
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
-        temporary
-            .write_all(export.xml.as_bytes())
-            .map_err(|error| error.to_string())?;
-        temporary
-            .as_file()
-            .sync_all()
-            .map_err(|error| error.to_string())?;
-        temporary.persist(path).map_err(|error| error.to_string())?;
-        Ok(export.warnings)
+        musicxml::write_pages(&scores, title, path)
     }
 
     fn export_musicxml(&mut self) {
@@ -5186,7 +5185,14 @@ impl App {
 
     fn canvas(&mut self, context: &egui::Context) {
         let inherited_meter = self.inherited_time_signature();
-        if self.page.texture.is_none() && self.pending.is_none() && self.page.image.width() > 0 {
+        self.page.texture.poll(context);
+        if let Some(pending) = &mut self.pending {
+            pending.texture.poll(context);
+        }
+        if !self.page.texture.is_requested()
+            && self.pending.is_none()
+            && self.page.image.width() > 0
+        {
             self.set_texture(context);
         }
         egui::CentralPanel::default()
@@ -5224,7 +5230,8 @@ impl App {
                 let image_size = self
                     .pending
                     .as_ref()
-                    .and_then(|pending| pending.image_size)
+                    .and_then(|pending| pending.texture.size())
+                    .or(self.page.texture.size())
                     .or(self.page.import_image_size)
                     .unwrap_or_else(|| {
                         Vec2::new(
@@ -5951,7 +5958,14 @@ impl eframe::App for App {
         }
         self.show_dialog(context, frame);
         #[cfg(feature = "ui-screenshot")]
-        crate::screenshot::capture(context);
+        if self.pending.is_none()
+            && self.running_import.is_none()
+            && self.discovery.is_none()
+            && self.import_queue.is_empty()
+            && self.page.texture.as_ref().is_some()
+        {
+            crate::screenshot::capture(context);
+        }
     }
 }
 
@@ -8063,7 +8077,7 @@ mod tests {
                 score: recognition::recognize(&image),
                 image,
                 import_image_size: None,
-                texture: None,
+                texture: PageTexture::default(),
                 selected: None,
                 selected_rest: None,
                 selected_object: None,
@@ -8517,7 +8531,7 @@ mod tests {
         );
         app.switch_page(1);
         let _ = context.run(Default::default(), |context| app.canvas(context));
-        assert!(app.page.texture.is_none());
+        assert!(app.page.texture.as_ref().is_none());
         app.retry_import();
         assert!(matches!(app.page.import, ImportState::Queued));
         assert_eq!(app.import_queue.len(), 1);
@@ -8712,7 +8726,7 @@ mod tests {
         let context = egui::Context::default();
         let _ = context.run(Default::default(), |context| app.canvas(context));
         assert!(
-            app.page.texture.is_some(),
+            app.page.texture.is_requested(),
             "new pages acquire their image texture on first display"
         );
     }
@@ -8935,8 +8949,7 @@ mod tests {
             mode: JobMode::AppendPages,
             receiver,
             progress: None,
-            image_size: None,
-            texture: None,
+            texture: PageTexture::default(),
         });
         sender
             .send(JobEvent::Image(GrayImage::new(300, 400).into()))
@@ -9060,6 +9073,7 @@ mod tests {
                     let mut app = demo_app();
                     app.page.zoom = zoom;
                     app.set_texture(&context);
+                    app.page.texture.finish(&context);
                     app.page.score.notes.clear();
                     app.page.score.rests.clear();
                     app.page.score.barlines.clear();
@@ -9228,6 +9242,7 @@ mod tests {
             App::configure_style(&context);
             let mut app = demo_app();
             app.set_texture(&context);
+            app.page.texture.finish(&context);
             let before = serde_json::to_value(&app.page.score).unwrap();
             let render = |app: &mut App, events| {
                 context.run(
@@ -9633,6 +9648,7 @@ mod tests {
             let mut app = demo_app();
             app.show_preview = false;
             app.set_texture(&context);
+            app.page.texture.finish(&context);
             let scan_texture = app.page.texture.as_ref().unwrap().id();
             app.page.score.add_rest(300.0, 130.0, Duration::Quarter);
             app.page.score.barlines.push(Barline {
@@ -11670,6 +11686,205 @@ mod tests {
     }
 
     #[test]
+    fn page_progress_and_import_completion_reuse_the_prepared_texture() {
+        check_import_texture_reuse(100, 200);
+    }
+
+    #[test]
+    fn large_page_import_upgrades_thumbnail_without_clearing_the_visible_texture() {
+        check_import_texture_reuse(196, 9819);
+    }
+
+    fn check_import_texture_reuse(width: u32, height: u32) {
+        let context = egui::Context::default();
+        let mut app = demo_app();
+        let score = app.page.score.clone();
+        app.queue_images(vec!["scan.png".into()], JobMode::ReplaceDocument);
+        let sender = controlled_import(&mut app, 0);
+        let image = GrayImage::new(width, height);
+        sender.send(JobEvent::Image(image.clone().into())).unwrap();
+        app.poll_imports(&context);
+        app.set_texture(&context);
+        app.page.texture.finish(&context);
+        let id = app.page.texture.as_ref().unwrap().id();
+        let _ = context.run(Default::default(), |_| {});
+        for completed_steps in 1..4 {
+            sender
+                .send(JobEvent::Progress(recognition::RecognitionProgress {
+                    stage: "Find notes",
+                    completed_steps,
+                    total_steps: 4,
+                    staff: None,
+                }))
+                .unwrap();
+            app.poll_imports(&context);
+            let output = context.run(Default::default(), |context| app.canvas(context));
+            assert_eq!(app.page.texture.as_ref().unwrap().id(), id);
+            assert!(app.page.texture.is_requested());
+            assert!(
+                output
+                    .textures_delta
+                    .set
+                    .iter()
+                    .all(|(changed, _)| *changed != id)
+            );
+        }
+        sender
+            .send(JobEvent::Finished(Box::new(Ok(Loaded::single(
+                image,
+                score,
+                "scan.png".into(),
+            )))))
+            .unwrap();
+        app.poll_imports(&context);
+        assert!(app.page.import.ready());
+        assert_eq!(app.page.texture.as_ref().unwrap().id(), id);
+        assert_eq!(app.page.image.dimensions(), (width, height));
+        assert!(app.page.import_image_size.is_none());
+        let output = context.run(Default::default(), |context| app.canvas(context));
+        assert!(
+            output
+                .textures_delta
+                .set
+                .iter()
+                .all(|(changed, _)| *changed != id)
+        );
+        app.page.texture.finish(&context);
+        assert_eq!(app.page.texture.as_ref().unwrap().id(), id);
+        assert_eq!(
+            app.page.texture.size(),
+            Some(Vec2::new(width as f32, height as f32))
+        );
+        assert!(!app.page.texture.is_thumbnail());
+        if height > 1600 {
+            assert_eq!(app.page.texture.as_ref().unwrap().size(), [40, 2048]);
+        }
+    }
+
+    #[test]
+    fn page_textures_respect_renderer_limits_without_changing_source_pixels() {
+        for (size, limit, expected) in [
+            ((196, 9819), 8192, [81, 4096]),
+            ((9819, 196), 8192, [4096, 81]),
+            ((196, 9819), 2048, [40, 2048]),
+            ((1, 9819), 8192, [1, 4096]),
+            ((4096, 8), 8192, [4096, 8]),
+            ((400, 200), 2048, [400, 200]),
+        ] {
+            let context = egui::Context::default();
+            let image = GrayImage::from_fn(size.0, size.1, |x, y| {
+                image::Luma([(x.wrapping_add(y) % 256) as u8])
+            });
+            let original = image.clone();
+            let mut texture = None;
+            let output = context.run(
+                egui::RawInput {
+                    max_texture_side: Some(limit),
+                    ..Default::default()
+                },
+                |context| {
+                    let mut prepared = PageTexture::default();
+                    prepared.request(context, image.clone());
+                    prepared.finish(context);
+                    texture = prepared.as_ref().cloned();
+                },
+            );
+            let texture = texture.unwrap();
+            assert_eq!(texture.size(), expected, "{size:?} at limit {limit}");
+            let upload = output
+                .textures_delta
+                .set
+                .iter()
+                .find(|(id, _)| *id == texture.id())
+                .unwrap();
+            assert_eq!(upload.1.image.size(), expected);
+            if expected == [size.0 as usize, size.1 as usize] {
+                let egui::ImageData::Color(pixels) = &upload.1.image;
+                assert!(
+                    pixels
+                        .pixels
+                        .iter()
+                        .zip(image.pixels())
+                        .all(|(display, source)| { *display == Color32::from_gray(source.0[0]) })
+                );
+            }
+            assert_eq!(image, original);
+        }
+    }
+
+    #[test]
+    fn large_page_canvas_and_processing_preview_keep_original_coordinates() {
+        let context = egui::Context::default();
+        let mut app = demo_app();
+        app.page.image = GrayImage::from_pixel(196, 9819, image::Luma([255]));
+        app.page.zoom = 0.5;
+        let original_image = app.page.image.clone();
+        let original_score = serde_json::to_value(&app.page.score).unwrap();
+        // Keep the sender alive while inspecting the in-progress image.
+        let (sender, receiver) = mpsc::channel();
+        let mut receiver = Some(receiver);
+        for processing in [false, true] {
+            if processing {
+                app.pending = Some(PendingJob {
+                    mode: JobMode::ReplaceDocument,
+                    receiver: receiver.take().unwrap(),
+                    progress: None,
+                    texture: PageTexture::default(),
+                });
+                sender
+                    .send(JobEvent::Image(original_image.clone().into()))
+                    .unwrap();
+            }
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0))),
+                    max_texture_side: Some(8192),
+                    ..Default::default()
+                },
+                |context| {
+                    if processing {
+                        app.poll_job(context);
+                        app.pending.as_mut().unwrap().texture.finish(context);
+                    } else {
+                        app.set_texture(context);
+                        app.page.texture.finish(context);
+                    }
+                    app.canvas(context);
+                },
+            );
+            let texture = if processing {
+                let pending = app.pending.as_ref().unwrap();
+                assert_eq!(pending.texture.size(), Some(Vec2::new(196.0, 9819.0)));
+                pending.texture.as_ref().unwrap()
+            } else {
+                app.page.texture.as_ref().unwrap()
+            };
+            assert_eq!(
+                texture.size(),
+                if processing { [31, 1600] } else { [81, 4096] }
+            );
+            let page = output
+                .shapes
+                .iter()
+                .find(|shape| {
+                    matches!(&shape.shape,
+                    egui::Shape::Mesh(mesh) if mesh.texture_id == texture.id())
+                })
+                .expect("page image must be painted");
+            let bounds = page.shape.visual_bounding_rect();
+            assert!((bounds.height() - bounds.width() * 9819.0 / 196.0).abs() < 0.1);
+            if !processing {
+                assert!((bounds.size() - Vec2::new(98.0, 4909.5)).length() < 0.1);
+            }
+            assert_eq!(app.page.image, original_image);
+            assert_eq!(
+                serde_json::to_value(&app.page.score).unwrap(),
+                original_score
+            );
+        }
+    }
+
+    #[test]
     fn styled_workspace_fits_large_scans_and_small_windows() {
         for (size, theme) in [Vec2::new(760.0, 520.0), Vec2::new(1280.0, 820.0)]
             .into_iter()
@@ -12250,8 +12465,7 @@ mod tests {
             mode: JobMode::ReplaceDocument,
             receiver,
             progress: None,
-            image_size: None,
-            texture: None,
+            texture: PageTexture::default(),
         });
         send_key(&mut app, egui::Key::F6, egui::Modifiers::NONE);
         assert!(app.page.selected_object.is_none());

@@ -4,6 +4,52 @@ use libreomr::i18n;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Attach to the caller's console if startup did not already inherit it.
+/// Preserve redirected handles so pipes and captured stdout/stderr keep working.
+#[cfg(target_os = "windows")]
+pub fn attach_parent_console() {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+        fn GetStdHandle(kind: u32) -> *mut c_void;
+        fn SetStdHandle(kind: u32, handle: *mut c_void) -> i32;
+    }
+    // SAFETY: These APIs accept the documented pseudo process ID and standard
+    // handle constants. Saved handles stay owned by the process and are not closed.
+    unsafe {
+        let kinds = [-10_i32 as u32, -11_i32 as u32, -12_i32 as u32];
+        let handles = kinds.map(|kind| GetStdHandle(kind));
+        if AttachConsole(u32::MAX) != 0 {
+            for (kind, handle) in kinds.into_iter().zip(handles) {
+                if !handle.is_null() && handle as isize != -1 {
+                    SetStdHandle(kind, handle);
+                }
+            }
+        }
+    }
+}
+
+/// Older Windows versions ignore consoleAllocationPolicy and may allocate a
+/// console on desktop launch. Close it before starting the UI, while keeping
+/// an inherited terminal (and its diagnostics) attached.
+#[cfg(target_os = "windows")]
+pub fn detach_private_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(processes: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut process = 0;
+    // SAFETY: The buffer has space for one process ID. A return value greater
+    // than one means other processes share the console, so we leave it alone.
+    unsafe {
+        if GetConsoleProcessList(&mut process, 1) == 1 {
+            FreeConsole();
+        }
+    }
+}
+
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

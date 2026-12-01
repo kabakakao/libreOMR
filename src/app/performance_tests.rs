@@ -113,10 +113,16 @@ fn switching_pages_releases_inactive_textures_and_recreates_them_on_return() {
     for page in [0, 1, 2, 0] {
         app.switch_page(page);
         let _ = context.run(Default::default(), |context| app.canvas(context));
+        app.page.texture.finish(&context);
         render_preview(&mut app, &context);
-        assert!(app.page.texture.is_some());
+        assert!(app.page.texture.as_ref().is_some());
         assert_eq!(app.page.image.get_pixel(0, 0)[0], page as u8);
-        assert!(app.pages.iter().flatten().all(|p| p.texture.is_none()));
+        assert!(
+            app.pages
+                .iter()
+                .flatten()
+                .all(|p| !p.texture.is_requested())
+        );
         assert_eq!(
             context
                 .tex_manager()

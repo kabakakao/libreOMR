@@ -9,6 +9,31 @@ use crate::model::{
     TimeSignature,
 };
 
+/// Export all pages together, replacing the destination only after a complete write.
+pub fn write_pages(
+    pages: &[&Score],
+    title: &str,
+    path: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    use std::io::Write;
+    let export = export_pages(pages, title)?;
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+    temporary
+        .write_all(export.xml.as_bytes())
+        .map_err(|error| error.to_string())?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    temporary.persist(path).map_err(|error| error.to_string())?;
+    Ok(export.warnings)
+}
+
 #[derive(Debug)]
 pub struct Export {
     pub xml: String,

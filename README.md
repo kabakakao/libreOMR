@@ -60,7 +60,9 @@ The proposals shown are not a finished, corrected transcription.
 
 Published versions are available from
 [GitHub Releases](https://github.com/kabakakao/libreOMR/releases).
-The [0.2.0 release notes](docs/release-notes/0.2.0.md) describe multi-part scores,
+The [0.3.0 release notes](docs/release-notes/0.3.0.md) describe command-line export,
+large-score performance improvements and beam editing. The
+[0.2.0 release notes](docs/release-notes/0.2.0.md) describe multi-part scores,
 lyrics and offline OCR, voice editing, and bows and dynamic wedges across systems.
 
 | Platform | Package |
@@ -75,8 +77,12 @@ On macOS, copy `libreOMR.app` to Applications. The app is not yet signed or
 notarized, so macOS may require approval in **System Settings > Privacy & Security**.
 Intel Macs are not supported.
 
-The Windows executable starts without a console window and embeds icons at
-multiple resolutions for Explorer and shortcuts. The macOS bundle includes
+The Windows executable makes PowerShell and CMD wait for completion and return
+the actual exit code. On Windows 11 24H2 or newer, the application manifest also
+prevents a console window when launched from Explorer. On older Windows versions,
+the desktop app immediately closes a newly allocated console; it may briefly
+flash during startup. The EXE embeds icons at multiple resolutions for Explorer
+and shortcuts. The macOS bundle includes
 Finder and Dock icons with Retina resolutions.
 
 Linux requires a graphical X11 or Wayland session and the system libraries
@@ -101,8 +107,8 @@ additional OpenGL driver or separately downloaded OpenGL DLL is required.
 Windows 10/11 and working Direct3D 12 support in Windows and the graphics driver
 are required.
 
-Startup and runtime errors appear in a native error dialog, even if the main
-window could not open. The dialog includes technical details and the error-report
+Desktop startup and runtime errors appear in a native error dialog, even if the
+main window could not open. The dialog includes technical details and the error-report
 path. On Windows this is normally `%LOCALAPPDATA%\libreOMR\error.log`, falling
 back to `%TEMP%\libreOMR\error.log`. Rust panics are also reported and logged
 with a stack trace. Attach the report when filing an issue.
@@ -155,6 +161,51 @@ open target/release/libreOMR.app
 ```
 
 ## Usage
+
+### Command-line arguments
+
+Pass a file to open it directly in the desktop app. libreOMR detects saved
+recognition projects (JSON, including older single-page projects) and score
+documents (PDF, PNG, JPEG, TIFF, BMP) automatically:
+
+```sh
+libreomr "score.pdf"
+libreomr "score.libreomr.json"
+```
+
+Use `--cli` with one input file to recognize and export without opening any UI.
+All pages are exported together. Saved projects retain their corrections and
+are exported without running recognition again.
+
+Headless recognition uses the default recognition options, with lyric OCR
+disabled. Lyrics already present in saved projects are preserved.
+
+```sh
+libreomr "score.pdf" --cli
+libreomr --cli "score.pdf" --out "exports/result.musicxml" --silent
+```
+
+Without `--out`, the input extension is replaced by `.musicxml` in the same
+directory (`score.pdf` becomes `score.musicxml`). `--out` specifies the entire
+destination path, including the filename; relative and absolute paths are
+accepted, and the parent directory must exist. An existing output is replaced
+only after a successful export. The input file cannot be used as the output.
+
+`--out` and `--silent` require `--cli`. Progress updates a single line in the
+terminal, followed by a final export message with the number of notices. Long
+statuses are shortened to fit the terminal width. Redirected stdout uses plain
+log lines with full export notices and no cursor controls; repeated identical
+updates are omitted. `--silent` suppresses all of these, including the success message. Errors
+always go to stderr, with no error dialogs in CLI mode. Exit codes are **0** for
+success, **1** for loading, recognition or export errors, and **2** for invalid
+arguments. Use `--help` for usage, and `--` before a filename beginning with `-`.
+On Windows, use `.\libreomr.exe`. PowerShell and CMD automatically wait until
+recognition and export finish; no pipeline or wrapper is needed. In PowerShell:
+
+```powershell
+.\libreomr.exe "C:\Scores\score.pdf" --cli --silent
+$LASTEXITCODE
+```
 
 ### 1. Open a score
 

@@ -12,7 +12,12 @@ This trades some page-switch work for a bounded number of scan textures.
 
 Recognition progress uses thumbnails with at most 1600 pixels per side, while
 preserving original page coordinates. Analysis and saved projects use the full
-image. PNG encoding when saving reads the image buffer directly.
+image. Display images are resized and converted to RGBA in background workers;
+the UI keeps the previous texture visible until its replacement is ready.
+Completed-page display textures are limited to 4096 pixels per side or the
+renderer limit, whichever is smaller. Completing recognition upgrades a progress
+thumbnail without clearing the visible image. PNG encoding when saving reads
+the image buffer directly.
 
 ## Reproduce the UI timing
 
@@ -34,7 +39,7 @@ Memory savings follow from the buffer sizes:
 | --- | --- | --- |
 | Progress grayscale copy, 4000 × 6000 page | 24 MB per update | 1.71 MB per update |
 | Corresponding progress RGBA texture | 96 MB | 6.82 MB |
-| Scan RGBA textures after visiting N such pages | N × 96 MB | 96 MB for the active page |
+| Scan RGBA textures after visiting N such pages | N × 96 MB | ≤ 44.73 MB for the active page |
 | Temporary grayscale copy during PNG encoding | 24 MB | none |
 
 These are decimal buffer sizes, not measurements of total process memory.

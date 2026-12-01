@@ -1,5 +1,6 @@
 pub mod beams;
 mod bow;
+pub mod cli;
 pub mod diagnostics;
 pub mod i18n;
 pub mod model;
@@ -16,4 +17,5 @@ pub mod benchmark;
 pub mod document_import;
 pub mod image_import;
 mod image_limits;
+pub mod input;
 mod tiff_import;
