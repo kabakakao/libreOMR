@@ -3,6 +3,8 @@ mod bow_tests;
 mod dialogs;
 #[cfg(test)]
 mod multiselect_tests;
+#[cfg(test)]
+mod performance_tests;
 mod problems;
 mod selection;
 
@@ -16,7 +18,9 @@ use std::{
 use dialogs::{DiscardAction, Request as DialogRequest};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2, emath::GuiRounding};
 use egui_phosphor::regular as icons;
-use image::{DynamicImage, GrayImage, ImageFormat};
+#[cfg(test)]
+use image::{DynamicImage, ImageFormat};
+use image::{GrayImage, ImageEncoder};
 use libreomr::{
     diagnostics::{self, Issue, Object, Severity},
     document_import::{DocumentPage, open_document},
@@ -140,9 +144,39 @@ enum JobMode {
 enum JobEvent {
     Status(&'static str),
     Pages(Vec<DocumentPage>),
-    Image(GrayImage),
+    Image(ImagePreview),
     Progress(recognition::RecognitionProgress),
     Finished(Box<Result<Loaded, String>>),
+}
+
+struct ImagePreview {
+    image: GrayImage,
+    size: Vec2,
+}
+
+impl ImagePreview {
+    fn new(image: &GrayImage) -> Self {
+        // Recognition keeps the original. Progress needs only a bounded image,
+        // especially when several updates wait in the worker's event queue.
+        let longest = image.width().max(image.height());
+        let preview = if longest > 1600 {
+            let side = |length| (u64::from(length) * 1600 / u64::from(longest)).max(1) as u32;
+            image::imageops::thumbnail(image, side(image.width()), side(image.height()))
+        } else {
+            image.clone()
+        };
+        Self {
+            image: preview,
+            size: Vec2::new(image.width() as f32, image.height() as f32),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<GrayImage> for ImagePreview {
+    fn from(image: GrayImage) -> Self {
+        Self::new(&image)
+    }
 }
 
 struct PendingJob {
@@ -166,14 +200,14 @@ impl JobReporter {
     }
 
     fn recognize(&self, image: &GrayImage) -> Score {
-        self.send(JobEvent::Image(image.clone()));
+        self.send(JobEvent::Image(ImagePreview::new(image)));
         recognition::recognize_with_progress(image, |progress| {
             self.send(JobEvent::Progress(progress));
         })
     }
 
     fn straighten(&self, image: GrayImage) -> GrayImage {
-        self.send(JobEvent::Image(image.clone()));
+        self.send(JobEvent::Image(ImagePreview::new(&image)));
         self.send(JobEvent::Status("Check skew and straighten image"));
         recognition::straighten(image)
     }
@@ -183,7 +217,7 @@ impl JobReporter {
         image: &GrayImage,
         text: Vec<libreomr::model::TextGlyph>,
     ) -> Result<Score, String> {
-        self.send(JobEvent::Image(image.clone()));
+        self.send(JobEvent::Image(ImagePreview::new(image)));
         recognition::recognize_with_options(image, text, self.options, |progress| {
             self.send(JobEvent::Progress(progress))
         })
@@ -268,6 +302,7 @@ enum InspectorSection {
 #[derive(Default)]
 struct PageState {
     image: GrayImage,
+    import_image_size: Option<Vec2>,
     texture: Option<egui::TextureHandle>,
     score: Score,
     selected: Option<usize>,
@@ -413,6 +448,7 @@ impl App {
         }
         self.dirty = true;
         self.problems.invalidate();
+        self.page.preview.invalidate_layout();
     }
 
     fn new_queued_page(&mut self, source: ImportSource) -> PageState {
@@ -478,6 +514,7 @@ impl App {
         self.reveal_tab = true;
         self.dirty = true;
         self.problems.invalidate();
+        self.page.preview.invalidate_layout();
     }
 
     fn needs_discovery(source: &ImportSource) -> bool {
@@ -533,6 +570,7 @@ impl App {
         let id = discovery.page_id;
         self.discovery = None;
         self.problems.invalidate();
+        self.page.preview.invalidate_layout();
         match result {
             Ok(pages) => self.expand_document(id, pages),
             Err(error) => {
@@ -615,8 +653,9 @@ impl App {
                             progress: Some(progress),
                         }
                     }
-                    JobEvent::Image(image) => {
-                        page.image = image;
+                    JobEvent::Image(preview) => {
+                        page.image = preview.image;
+                        page.import_image_size = Some(preview.size);
                         page.texture = None;
                     }
                     JobEvent::Finished(result) => match *result {
@@ -641,6 +680,7 @@ impl App {
                 self.running_import = None;
                 self.dirty = true;
                 self.problems.invalidate();
+                self.page.preview.invalidate_layout();
                 if self.page.id == id && self.pending.is_none() {
                     self.status_error = matches!(self.page.import, ImportState::Failed(_));
                     self.status = match &self.page.import {
@@ -663,6 +703,7 @@ impl App {
 
     fn retry_import(&mut self) {
         self.problems.invalidate();
+        self.page.preview.invalidate_layout();
         if let (ImportState::Failed(_), Some(source)) = (&self.page.import, &self.page.source) {
             self.import_queue.push_back(QueuedImport {
                 page_id: self.page.id,
@@ -682,6 +723,7 @@ impl App {
         self.reveal_tab = true;
         self.dirty = true;
         self.problems.invalidate();
+        self.page.preview.invalidate_layout();
     }
 
     fn page_at(&self, index: usize) -> &PageState {
@@ -702,6 +744,10 @@ impl App {
             return;
         }
         let next = self.pages[index].take().expect("inactive page");
+        // A full-resolution RGBA texture costs four times the grayscale page.
+        // Only the active page needs GPU resources; recreate them on demand.
+        self.page.texture = None;
+        self.page.preview.release_render_cache();
         self.pages[self.active_page] = Some(std::mem::replace(&mut self.page, next));
         self.active_page = index;
         self.reveal_tab = true;
@@ -727,6 +773,7 @@ impl App {
         self.reveal_tab = true;
         self.dirty = true;
         self.problems.invalidate();
+        self.page.preview.invalidate_layout();
     }
 
     fn apply_loaded(&mut self, loaded: Loaded, mode: JobMode) {
@@ -742,6 +789,7 @@ impl App {
             return;
         }
         self.problems.invalidate();
+        self.page.preview.invalidate_layout();
         self.reveal_tab = true;
         let mut pages: Vec<_> = loaded
             .pages
@@ -772,11 +820,13 @@ impl App {
                 self.switch_page(first);
                 self.dirty = true;
                 self.problems.invalidate();
+                self.page.preview.invalidate_layout();
             }
             JobMode::ReplacePage => {
                 self.page = pages.remove(0);
                 self.dirty = true;
                 self.problems.invalidate();
+                self.page.preview.invalidate_layout();
             }
             JobMode::AddLyrics => unreachable!("lyrics handled above"),
         }
@@ -1599,6 +1649,7 @@ impl App {
             return;
         };
         self.problems.invalidate();
+        self.page.preview.invalidate_layout();
         let delta = position - drag.origin;
         match drag.target {
             DragTarget::Body(Object::KeyChange(index)) => {
@@ -1991,6 +2042,7 @@ impl App {
             },
         };
         self.problems.invalidate();
+        self.page.preview.invalidate_layout();
         self.pending = Some(PendingJob {
             mode,
             receiver,
@@ -2023,10 +2075,9 @@ impl App {
                     self.status = i18n::tr(progress.stage).into();
                     pending.progress = Some(progress);
                 }
-                Ok(JobEvent::Image(image)) => {
-                    pending.image_size =
-                        Some(Vec2::new(image.width() as f32, image.height() as f32));
-                    pending.texture = Some(Self::image_texture(context, &image));
+                Ok(JobEvent::Image(preview)) => {
+                    pending.image_size = Some(preview.size);
+                    pending.texture = Some(Self::image_texture(context, &preview.image));
                 }
                 Ok(JobEvent::Finished(result)) => break *result,
                 Err(mpsc::TryRecvError::Empty) => return,
@@ -2088,6 +2139,7 @@ impl App {
         self.page.redo.clear();
         self.dirty = true;
         self.problems.invalidate();
+        self.page.preview.invalidate_layout();
     }
 
     fn undo(&mut self) {
@@ -2104,6 +2156,7 @@ impl App {
             self.page.object_drag = None;
             self.dirty = true;
             self.problems.invalidate();
+            self.page.preview.invalidate_layout();
         }
     }
 
@@ -2121,6 +2174,7 @@ impl App {
             self.page.object_drag = None;
             self.dirty = true;
             self.problems.invalidate();
+            self.page.preview.invalidate_layout();
         }
     }
 
@@ -2518,8 +2572,13 @@ impl App {
                 )
             })?;
             let mut png = Cursor::new(Vec::new());
-            DynamicImage::ImageLuma8(page.image.clone())
-                .write_to(&mut png, ImageFormat::Png)
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(
+                    page.image.as_raw(),
+                    page.image.width(),
+                    page.image.height(),
+                    image::ExtendedColorType::L8,
+                )
                 .map_err(|error| error.to_string())?;
             pages.push(ProjectPage {
                 image_name: page.name.clone(),
@@ -3329,7 +3388,7 @@ impl App {
                         Object::RepeatMark(i) => crate::preview::Selection::RepeatMark(i),
                     })
                     .collect();
-                let selection = self.page.preview.show_document(
+                let selection = self.page.preview.show_document_cached(
                     ui,
                     &self.page.score,
                     self.page.selected_staff,
@@ -5166,6 +5225,7 @@ impl App {
                     .pending
                     .as_ref()
                     .and_then(|pending| pending.image_size)
+                    .or(self.page.import_image_size)
                     .unwrap_or_else(|| {
                         Vec2::new(
                             self.page.image.width() as f32,
@@ -5256,6 +5316,12 @@ impl App {
                         }
                         let map = |x: f32, y: f32| rect.min + Vec2::new(x, y) * self.page.zoom;
                         for (staff_index, staff) in self.page.score.staves.iter().enumerate() {
+                            if !ui.is_rect_visible(Rect::from_min_max(
+                                map(staff.left, staff.lines[0] - staff.spacing() * 0.3),
+                                map(staff.right, staff.lines[4] + staff.spacing() * 0.3),
+                            )) {
+                                continue;
+                            }
                             for (index, measure) in self
                                 .page
                                 .score
@@ -5858,6 +5924,7 @@ impl eframe::App for App {
             self.settings.apply(context);
             if i18n::language() != previous_language {
                 self.problems.invalidate();
+                self.page.preview.invalidate_layout();
                 if !self.status_error {
                     self.status = self
                         .pending
@@ -7995,6 +8062,7 @@ mod tests {
             page: PageState {
                 score: recognition::recognize(&image),
                 image,
+                import_image_size: None,
                 texture: None,
                 selected: None,
                 selected_rest: None,
@@ -8396,7 +8464,7 @@ mod tests {
         let sender = controlled_import(&mut app, 1);
         let imported_id = app.page_at(1).id;
         sender
-            .send(JobEvent::Image(GrayImage::new(100, 200)))
+            .send(JobEvent::Image(GrayImage::new(100, 200).into()))
             .unwrap();
         app.poll_imports(&context);
         assert_eq!(app.page.image, image);
@@ -8594,8 +8662,10 @@ mod tests {
         assert_colors(&mut app, Some(false));
 
         // A meter printed on the active page overrides preceding pages.
+        app.snapshot();
         app.page.score.staves[0].header.time_signature = Some(three_four);
         assert_colors(&mut app, Some(true));
+        app.snapshot();
         app.page.score.staves[0].header.time_signature = None;
         app.move_page(0, 2);
         assert_eq!(app.active_page, 1);
@@ -8869,7 +8939,7 @@ mod tests {
             texture: None,
         });
         sender
-            .send(JobEvent::Image(GrayImage::new(300, 400)))
+            .send(JobEvent::Image(GrayImage::new(300, 400).into()))
             .unwrap();
         app.poll_job(&context);
         let _ = context.run(Default::default(), |context| app.canvas(context));

@@ -538,6 +538,10 @@ pub(crate) struct Preview {
     anchor_drag: Option<AnchorDrag>,
     anchor_edit: Option<AnchorEdit>,
     document_layout: Option<ScoreLayout>,
+    layout_dirty: bool,
+    layout_context: Option<(Option<TimeSignature>, f32)>,
+    #[cfg(test)]
+    pub(crate) layout_builds: usize,
     document_scale: f32,
     zoom: f32,
     last_follow: Option<FollowTarget>,
@@ -597,6 +601,10 @@ impl Default for Preview {
             anchor_drag: None,
             anchor_edit: None,
             document_layout: None,
+            layout_dirty: true,
+            layout_context: None,
+            #[cfg(test)]
+            layout_builds: 0,
             document_scale: 1.0,
             zoom: 1.0,
             last_follow: None,
@@ -781,6 +789,17 @@ impl Item {
 }
 
 impl Preview {
+    pub(crate) fn invalidate_layout(&mut self) {
+        // Keep geometry available while dragging an anchor; rebuild on release.
+        self.layout_dirty = true;
+    }
+
+    pub(crate) fn release_render_cache(&mut self) {
+        self.glyphs.clear();
+        self.document_layout = None;
+        self.invalidate_layout();
+    }
+
     pub(crate) fn fitted() -> Self {
         Self {
             fit_width: true,
@@ -1066,7 +1085,22 @@ impl Preview {
         }
     }
 
+    // Direct preview tests mutate scores without the app's edit lifecycle.
+    #[cfg(test)]
     pub(crate) fn show_document(
+        &mut self,
+        ui: &mut egui::Ui,
+        score: &Score,
+        staff: usize,
+        selected: Option<Selection>,
+        inherited: Option<TimeSignature>,
+    ) -> Option<Selection> {
+        self.invalidate_layout();
+        self.show_document_cached(ui, score, staff, selected, inherited)
+    }
+
+    /// The caller invalidates the layout whenever the score changes.
+    pub(crate) fn show_document_cached(
         &mut self,
         ui: &mut egui::Ui,
         score: &Score,
@@ -1079,11 +1113,21 @@ impl Preview {
             return None;
         }
         let dragging = self.anchor_drag.is_some();
-        let layout = if dragging && let Some(layout) = &self.document_layout {
-            layout.clone()
+        let layout_context = Some((inherited, ui.ctx().pixels_per_point()));
+        let reuse = dragging || (!self.layout_dirty && self.layout_context == layout_context);
+        let layout = if reuse && let Some(layout) = self.document_layout.take() {
+            layout
         } else {
+            #[cfg(test)]
+            {
+                self.layout_builds += 1;
+            }
             Self::score_layout(ui, score, inherited)
         };
+        if !dragging {
+            self.layout_dirty = false;
+            self.layout_context = layout_context;
+        }
         let target = Self::follow_target(score, staff, selected);
         let system = layout
             .systems

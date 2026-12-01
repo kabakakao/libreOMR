@@ -165,6 +165,9 @@ PDF and multipage TIFF files get a separate tab for each page. Pages are analyze
 sequentially in the background.
 PDF pages render at up to 300 dpi. Large pages are scaled down to at most
 10,000 pixels per side and 64 megapixels while preserving their aspect ratio.
+Only the active page keeps its display textures; recognition progress uses
+smaller thumbnails. Original page images remain available at full resolution.
+See [Large-score performance](docs/performance.md) for measurements and limits.
 
 Use **File > Add pages**, or the **+** beside the tabs, to add more pages.
 Drag tabs to reorder them; this also determines export order. **Fit**, the zoom
