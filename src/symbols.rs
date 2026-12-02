@@ -1,15 +1,26 @@
 use std::sync::OnceLock;
 
+mod articulation_image;
+mod clef_changes;
+mod correlation;
+mod head_matching;
+#[cfg(test)]
+mod preparation_tests;
+mod rest_candidates;
+mod rest_matching;
+mod templates;
+pub(crate) use clef_changes::recognize_clef_changes;
+pub(crate) use rest_candidates::RestCandidates;
 #[cfg(test)]
 mod time_change_tests;
 mod time_changes;
+mod window_energy;
 
 use ab_glyph::{Font, FontRef};
 use image::{
     GrayImage, Luma,
     imageops::{self, FilterType},
 };
-use imageproc::template_matching::{MatchTemplateMethod, match_template};
 
 use crate::model::{
     Articulation, Barline, Clef, Duration, Dynamic, DynamicKind, KeyChange, KeySignature, Rest,
@@ -25,10 +36,21 @@ pub(crate) enum HeadKind {
     Whole,
 }
 
+#[derive(Clone)]
 pub(crate) struct Notehead {
     pub x: f32,
     pub y: f32,
     pub kind: HeadKind,
+}
+
+pub(crate) fn notehead_is_excluded(staff: &Staff, x: f32, y: f32) -> bool {
+    let margin = staff.spacing() * 0.3;
+    staff.header.symbol_bounds().any(|bounds| {
+        x >= bounds.left - margin
+            && x <= bounds.right + margin
+            && y >= bounds.top - margin
+            && y <= bounds.bottom + margin
+    })
 }
 
 fn trimmed_glyph(character: char) -> GrayImage {
@@ -515,10 +537,9 @@ pub(crate) fn recognize_dynamics(binary: &GrayImage, score: &Score) -> Vec<Dynam
             {
                 continue;
             }
-            if [&staff.header.clef_bounds, &staff.header.time_bounds]
-                .into_iter()
-                .flatten()
-                .chain(staff.header.key_bounds.iter())
+            if staff
+                .header
+                .symbol_bounds()
                 .chain(
                     score
                         .rests
@@ -559,7 +580,16 @@ pub(crate) fn recognize_dynamics(binary: &GrayImage, score: &Score) -> Vec<Dynam
     found
 }
 
+#[cfg(test)]
 pub(crate) fn recognize_articulations(binary: &GrayImage, score: &mut Score) {
+    recognize_articulations_with_workers(binary, score, 2);
+}
+
+pub(crate) fn recognize_articulations_with_workers(
+    binary: &GrayImage,
+    score: &mut Score,
+    workers: usize,
+) {
     if score.notes.is_empty() {
         return;
     }
@@ -583,330 +613,333 @@ pub(crate) fn recognize_articulations(binary: &GrayImage, score: &mut Score) {
                 .map(|character| (Articulation::Staccatissimo, trimmed_glyph(character))),
         )
         .collect();
-    let mut proposals = vec![None; score.notes.len()];
-    for (staff_index, staff) in score.staves.iter().enumerate() {
-        let gap = staff.spacing();
-        let left = staff.left.max(0.0) as u32;
-        let top = (staff.lines[0] - gap * 6.0).max(0.0) as u32;
-        let right = staff.right.min(binary.width() as f32) as u32;
-        let bottom = (staff.lines[4] + gap * 6.0).min(binary.height() as f32) as u32;
-        if right <= left || bottom <= top {
-            continue;
-        }
-        let mut image =
-            imageops::crop_imm(binary, left, top, right - left, bottom - top).to_image();
-        for (column, row, pixel) in image.enumerate_pixels_mut() {
-            let source_x = left + column;
-            let source_y = top + row;
-            let on_line = staff
-                .lines
-                .iter()
-                .any(|line| (*line - source_y as f32).abs() <= (gap * 0.12).max(1.0));
-            let offset = (gap * 0.2).ceil() as u32;
-            let crossing = source_y >= offset
-                && source_y + offset < binary.height()
-                && binary.get_pixel(source_x, source_y - offset)[0] == 0
-                && binary.get_pixel(source_x, source_y + offset)[0] == 0
-                && binary.get_pixel(source_x, source_y - 1)[0] == 0
-                && binary.get_pixel(source_x, source_y + 1)[0] == 0;
-            let reach = (gap * 2.0).ceil() as u32;
-            let continuous = source_x >= reach
-                && source_x + reach < binary.width()
-                && binary.get_pixel(source_x - reach, source_y)[0] == 0
-                && binary.get_pixel(source_x + reach, source_y)[0] == 0;
-            if on_line && continuous && !crossing {
-                pixel[0] = 255;
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let results = crate::recognition::parallel::ordered_map(
+        score.staves.len(),
+        workers.min(available),
+        |staff_index| {
+            let staff = &score.staves[staff_index];
+            // Articulation proposals can only attach to a note on this staff.
+            // Other staves' pixels and notes remain available to their own searches.
+            if !score.notes.iter().any(|note| note.staff == staff_index) {
+                return Vec::new();
             }
-        }
-        let labels = imageproc::region_labelling::connected_components(
-            &image,
-            imageproc::region_labelling::Connectivity::Eight,
-            Luma([255]),
-        );
-        let maximum = labels.pixels().map(|label| label[0]).max().unwrap_or(0) as usize;
-        let mut components = vec![(u32::MAX, u32::MAX, 0, 0, 0_u32); maximum + 1];
-        for (column, row, label) in labels.enumerate_pixels() {
-            if label[0] == 0 {
-                continue;
+            let gap = staff.spacing();
+            let left = staff.left.max(0.0) as u32;
+            let top = (staff.lines[0] - gap * 6.0).max(0.0) as u32;
+            let right = staff.right.min(binary.width() as f32) as u32;
+            let bottom = (staff.lines[4] + gap * 6.0).min(binary.height() as f32) as u32;
+            if right <= left || bottom <= top {
+                return Vec::new();
             }
-            let bounds = &mut components[label[0] as usize];
-            bounds.0 = bounds.0.min(column);
-            bounds.1 = bounds.1.min(row);
-            bounds.2 = bounds.2.max(column);
-            bounds.3 = bounds.3.max(row);
-            bounds.4 += 1;
-        }
-        // Fermatas and combined articulations contain disconnected strokes/dots.
-        // Compare their complete vertical groups before considering individual parts.
-        let mut candidates: Vec<_> = components.iter().copied().skip(1).collect();
-        for (index, &(x0, y0, x1, y1, area)) in components.iter().enumerate().skip(1) {
-            for (other_index, &(ox0, oy0, ox1, oy1, other_area)) in
-                components.iter().enumerate().skip(index + 1)
-            {
-                let vertical_gap = (oy0 as f32 - y1 as f32).max(y0 as f32 - oy1 as f32);
-                let centers = ((x0 + x1) as f32 - (ox0 + ox1) as f32).abs() * 0.5;
-                if centers <= gap * 0.6
-                    && vertical_gap <= gap * 0.65
-                    && (x1.max(ox1) - x0.min(ox0)) as f32 <= gap * 2.0
-                    && (y1.max(oy1) - y0.min(oy0)) as f32 <= gap * 2.0
-                {
-                    candidates.push((
-                        x0.min(ox0),
-                        y0.min(oy0),
-                        x1.max(ox1),
-                        y1.max(oy1),
-                        area + other_area,
-                    ));
-                    let pair = (
-                        x0.min(ox0),
-                        y0.min(oy0),
-                        x1.max(ox1),
-                        y1.max(oy1),
-                        area + other_area,
-                    );
-                    for &(tx0, ty0, tx1, ty1, third_area) in components.iter().skip(other_index + 1)
-                    {
-                        let centers = ((pair.0 + pair.2) as f32 - (tx0 + tx1) as f32).abs() * 0.5;
-                        let vertical_gap =
-                            (ty0 as f32 - pair.3 as f32).max(pair.1 as f32 - ty1 as f32);
-                        if centers <= gap * 0.6
-                            && vertical_gap <= gap * 0.65
-                            && (pair.2.max(tx1) - pair.0.min(tx0)) as f32 <= gap * 2.0
-                            && (pair.3.max(ty1) - pair.1.min(ty0)) as f32 <= gap * 2.0
-                        {
-                            candidates.push((
-                                pair.0.min(tx0),
-                                pair.1.min(ty0),
-                                pair.2.max(tx1),
-                                pair.3.max(ty1),
-                                pair.4 + third_area,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        for (min_x, min_y, max_x, max_y, area) in candidates {
-            let width = (max_x - min_x + 1) as f32 / gap;
-            let height = (max_y - min_y + 1) as f32 / gap;
-            if min_x == 0 || min_y == 0 || max_x + 1 == image.width() || max_y + 1 == image.height()
-            {
-                continue;
-            }
-            let bounds = SymbolBounds {
-                left: (left + min_x) as f32,
-                top: (top + min_y) as f32,
-                right: (left + max_x + 1) as f32,
-                bottom: (top + max_y + 1) as f32,
-            };
-            let center_x = (bounds.left + bounds.right) / 2.0;
-            let center_y = (bounds.top + bounds.bottom) / 2.0;
-            if score
-                .repeat_marks
-                .iter()
-                .filter(|mark| mark.staff == staff_index)
-                .filter_map(|mark| mark.bounds.as_ref())
-                .any(|bounds| bounds.contains(center_x, center_y))
-            {
-                continue;
-            }
-            if [&staff.header.clef_bounds, &staff.header.time_bounds]
-                .into_iter()
-                .flatten()
-                .chain(staff.header.key_bounds.iter())
-                .chain(
-                    score
-                        .rests
-                        .iter()
-                        .filter(|rest| rest.staff == staff_index)
-                        .filter_map(|rest| rest.bounds.as_ref()),
-                )
-                .chain(
-                    score
-                        .dynamics
-                        .iter()
-                        .filter(|dynamic| dynamic.staff == staff_index)
-                        .filter_map(|dynamic| dynamic.bounds.as_ref()),
-                )
-                .chain(
-                    score
-                        .time_changes
-                        .iter()
-                        .filter(|change| change.staff == staff_index)
-                        .flat_map(|change| &change.bounds),
-                )
-                .chain(
-                    score
-                        .key_changes
-                        .iter()
-                        .filter(|change| change.staff == staff_index)
-                        .flat_map(|change| &change.bounds),
-                )
-                .any(|other| {
-                    center_x >= other.left
-                        && center_x <= other.right
-                        && center_y >= other.top
-                        && center_y <= other.bottom
-                })
-                || score
-                    .barlines
-                    .iter()
-                    .any(|bar| bar.staff == staff_index && (bar.x - center_x).abs() < gap * 1.8)
-                || score.notes.iter().any(|note| {
-                    (note.x - center_x).abs() < gap * 0.8 && (note.y - center_y).abs() < gap * 0.65
-                })
-            {
-                continue;
-            }
-            let density = area as f32 / ((max_x - min_x + 1) * (max_y - min_y + 1)) as f32;
-            let detected = if (0.12..=0.5).contains(&width)
-                && (0.12..=0.5).contains(&height)
-                && (0.65..=1.5).contains(&(width / height))
-                && (0.02..=0.2).contains(&(area as f32 / (gap * gap)))
-                && density >= 0.55
-            {
-                if components.iter().skip(1).any(
-                    |&(other_left, other_top, other_right, other_bottom, other_area)| {
-                        other_area as f32 > area as f32 * 1.5
-                            && other_left as f32 <= max_x as f32 + gap * 0.5
-                            && other_right as f32 >= min_x as f32 - gap * 0.5
-                            && other_top as f32 <= max_y as f32 + gap * 0.6
-                            && other_bottom as f32 >= min_y as f32 - gap * 0.6
-                            && !score.notes.iter().any(|note| {
-                                note.x >= (left + other_left) as f32
-                                    && note.x <= (left + other_right + 1) as f32
-                                    && note.y >= (top + other_top) as f32
-                                    && note.y <= (top + other_bottom + 1) as f32
-                            })
-                    },
-                ) {
+            let mut proposals = vec![None; score.notes.len()];
+            let mut image =
+                imageops::crop_imm(binary, left, top, right - left, bottom - top).to_image();
+            articulation_image::remove_staff_lines(binary, staff, left, top, &mut image);
+            let labels = imageproc::region_labelling::connected_components(
+                &image,
+                imageproc::region_labelling::Connectivity::Eight,
+                Luma([255]),
+            );
+            let maximum = labels.pixels().map(|label| label[0]).max().unwrap_or(0) as usize;
+            let mut components = vec![(u32::MAX, u32::MAX, 0, 0, 0_u32); maximum + 1];
+            for (column, row, label) in labels.enumerate_pixels() {
+                if label[0] == 0 {
                     continue;
                 }
-                Some((Articulation::Staccato, 0.85))
-            } else if (0.65..=1.5).contains(&width)
-                && (0.07..=0.25).contains(&height)
-                && width / height >= 3.0
-                && density >= 0.8
-            {
-                Some((Articulation::Tenuto, 0.9))
-            } else {
-                templates
-                    .iter()
-                    .filter_map(|(kind, template)| {
-                        let size_ok = match kind {
-                            Articulation::Accent => {
-                                (0.65..=1.9).contains(&width) && (0.25..=1.2).contains(&height)
-                            }
-                            Articulation::Staccatissimo => {
-                                (0.1..=0.8).contains(&width) && (0.35..=1.6).contains(&height)
-                            }
-                            Articulation::Marcato | Articulation::MarcatoStaccato => {
-                                (0.4..=1.5).contains(&width) && (0.45..=2.0).contains(&height)
-                            }
-                            _ => (0.5..=2.0).contains(&width) && (0.3..=2.0).contains(&height),
-                        };
-                        let aspect =
-                            width / height / (template.width() as f32 / template.height() as f32);
-                        let aspect_range = if *kind == Articulation::Staccatissimo {
-                            0.55..=1.65
-                        } else {
-                            0.8..=1.25
-                        };
-                        if !size_ok || !aspect_range.contains(&aspect) {
-                            return None;
-                        }
-                        let crop = imageops::crop_imm(
-                            &image,
-                            min_x,
-                            min_y,
-                            max_x - min_x + 1,
-                            max_y - min_y + 1,
-                        )
-                        .to_image();
-                        let mut quality = ink_similarity(&crop, template);
-                        // At a staff line the outermost ink row can be inseparable
-                        // from the line. Compare the correspondingly clipped outline.
-                        let cut = (template.height() as f32 * 0.15).round() as u32;
-                        if cut > 0 && cut < template.height() {
-                            for (edge, from_top) in
-                                [(bounds.top, true), (bounds.bottom - 1.0, false)]
+                let bounds = &mut components[label[0] as usize];
+                bounds.0 = bounds.0.min(column);
+                bounds.1 = bounds.1.min(row);
+                bounds.2 = bounds.2.max(column);
+                bounds.3 = bounds.3.max(row);
+                bounds.4 += 1;
+            }
+            // Fermatas and combined articulations contain disconnected strokes/dots.
+            // Compare their complete vertical groups before considering individual parts.
+            let mut candidates: Vec<_> = components.iter().copied().skip(1).collect();
+            for (index, &(x0, y0, x1, y1, area)) in components.iter().enumerate().skip(1) {
+                for (other_index, &(ox0, oy0, ox1, oy1, other_area)) in
+                    components.iter().enumerate().skip(index + 1)
+                {
+                    let vertical_gap = (oy0 as f32 - y1 as f32).max(y0 as f32 - oy1 as f32);
+                    let centers = ((x0 + x1) as f32 - (ox0 + ox1) as f32).abs() * 0.5;
+                    if centers <= gap * 0.6
+                        && vertical_gap <= gap * 0.65
+                        && (x1.max(ox1) - x0.min(ox0)) as f32 <= gap * 2.0
+                        && (y1.max(oy1) - y0.min(oy0)) as f32 <= gap * 2.0
+                    {
+                        candidates.push((
+                            x0.min(ox0),
+                            y0.min(oy0),
+                            x1.max(ox1),
+                            y1.max(oy1),
+                            area + other_area,
+                        ));
+                        let pair = (
+                            x0.min(ox0),
+                            y0.min(oy0),
+                            x1.max(ox1),
+                            y1.max(oy1),
+                            area + other_area,
+                        );
+                        for &(tx0, ty0, tx1, ty1, third_area) in
+                            components.iter().skip(other_index + 1)
+                        {
+                            let centers =
+                                ((pair.0 + pair.2) as f32 - (tx0 + tx1) as f32).abs() * 0.5;
+                            let vertical_gap =
+                                (ty0 as f32 - pair.3 as f32).max(pair.1 as f32 - ty1 as f32);
+                            if centers <= gap * 0.6
+                                && vertical_gap <= gap * 0.65
+                                && (pair.2.max(tx1) - pair.0.min(tx0)) as f32 <= gap * 2.0
+                                && (pair.3.max(ty1) - pair.1.min(ty0)) as f32 <= gap * 2.0
                             {
-                                if staff
-                                    .lines
-                                    .iter()
-                                    .any(|line| (*line - edge).abs() <= gap * 0.18)
-                                {
-                                    let clipped = imageops::crop_imm(
-                                        template,
-                                        0,
-                                        if from_top { cut } else { 0 },
-                                        template.width(),
-                                        template.height() - cut,
-                                    )
-                                    .to_image();
-                                    quality = quality.max(ink_similarity(&crop, &clipped));
-                                }
+                                candidates.push((
+                                    pair.0.min(tx0),
+                                    pair.1.min(ty0),
+                                    pair.2.max(tx1),
+                                    pair.3.max(ty1),
+                                    pair.4 + third_area,
+                                ));
                             }
                         }
-                        (quality >= 0.57).then_some((
-                            *kind,
-                            quality
-                                + if matches!(
-                                    kind,
-                                    Articulation::Portato
-                                        | Articulation::AccentStaccato
-                                        | Articulation::TenutoAccent
-                                        | Articulation::MarcatoStaccato
-                                        | Articulation::Fermata
-                                ) {
-                                    0.3
-                                } else {
-                                    0.0
-                                },
-                        ))
-                    })
-                    .max_by(|first, second| first.1.total_cmp(&second.1))
-            };
-            let Some((kind, quality)) = detected else {
-                continue;
-            };
-            let nearest = score
-                .notes
-                .iter()
-                .enumerate()
-                .filter_map(|(index, note)| {
-                    if note.staff != staff_index {
-                        return None;
                     }
-                    let horizontal = (note.x - center_x).abs() / gap;
-                    let vertical = if center_y < note.y {
-                        note.y - bounds.bottom
-                    } else {
-                        bounds.top - note.y
-                    } / gap;
-                    (horizontal <= 0.6
-                        && (if matches!(kind, Articulation::Staccato | Articulation::Tenuto) {
-                            0.7
-                        } else {
-                            0.45
-                        }..=5.0)
-                            .contains(&vertical))
-                    .then_some((index, vertical + horizontal * 3.0))
-                })
-                .min_by(|first, second| first.1.total_cmp(&second.1));
-            if let Some((index, distance)) = nearest
-                && score.notes[index].staff == staff_index
-            {
-                let rank = quality - distance * 0.03;
-                if proposals[index].is_none_or(|(_, previous)| rank > previous) {
-                    proposals[index] = Some((kind, rank));
                 }
             }
-        }
-    }
-    for (note, proposal) in score.notes.iter_mut().zip(proposals) {
-        if let Some((kind, _)) = proposal {
-            note.articulation = kind;
+            for (min_x, min_y, max_x, max_y, area) in candidates {
+                let width = (max_x - min_x + 1) as f32 / gap;
+                let height = (max_y - min_y + 1) as f32 / gap;
+                if min_x == 0
+                    || min_y == 0
+                    || max_x + 1 == image.width()
+                    || max_y + 1 == image.height()
+                {
+                    continue;
+                }
+                let bounds = SymbolBounds {
+                    left: (left + min_x) as f32,
+                    top: (top + min_y) as f32,
+                    right: (left + max_x + 1) as f32,
+                    bottom: (top + max_y + 1) as f32,
+                };
+                let center_x = (bounds.left + bounds.right) / 2.0;
+                let center_y = (bounds.top + bounds.bottom) / 2.0;
+                if score
+                    .repeat_marks
+                    .iter()
+                    .filter(|mark| mark.staff == staff_index)
+                    .filter_map(|mark| mark.bounds.as_ref())
+                    .any(|bounds| bounds.contains(center_x, center_y))
+                {
+                    continue;
+                }
+                if staff
+                    .header
+                    .symbol_bounds()
+                    .chain(
+                        score
+                            .rests
+                            .iter()
+                            .filter(|rest| rest.staff == staff_index)
+                            .filter_map(|rest| rest.bounds.as_ref()),
+                    )
+                    .chain(
+                        score
+                            .dynamics
+                            .iter()
+                            .filter(|dynamic| dynamic.staff == staff_index)
+                            .filter_map(|dynamic| dynamic.bounds.as_ref()),
+                    )
+                    .chain(
+                        score
+                            .time_changes
+                            .iter()
+                            .filter(|change| change.staff == staff_index)
+                            .flat_map(|change| &change.bounds),
+                    )
+                    .chain(
+                        score
+                            .key_changes
+                            .iter()
+                            .filter(|change| change.staff == staff_index)
+                            .flat_map(|change| &change.bounds),
+                    )
+                    .any(|other| {
+                        center_x >= other.left
+                            && center_x <= other.right
+                            && center_y >= other.top
+                            && center_y <= other.bottom
+                    })
+                    || score
+                        .barlines
+                        .iter()
+                        .any(|bar| bar.staff == staff_index && (bar.x - center_x).abs() < gap * 1.8)
+                    || score.notes.iter().any(|note| {
+                        (note.x - center_x).abs() < gap * 0.8
+                            && (note.y - center_y).abs() < gap * 0.65
+                    })
+                {
+                    continue;
+                }
+                let density = area as f32 / ((max_x - min_x + 1) * (max_y - min_y + 1)) as f32;
+                let detected = if (0.12..=0.5).contains(&width)
+                    && (0.12..=0.5).contains(&height)
+                    && (0.65..=1.5).contains(&(width / height))
+                    && (0.02..=0.2).contains(&(area as f32 / (gap * gap)))
+                    && density >= 0.55
+                {
+                    if components.iter().skip(1).any(
+                        |&(other_left, other_top, other_right, other_bottom, other_area)| {
+                            other_area as f32 > area as f32 * 1.5
+                                && other_left as f32 <= max_x as f32 + gap * 0.5
+                                && other_right as f32 >= min_x as f32 - gap * 0.5
+                                && other_top as f32 <= max_y as f32 + gap * 0.6
+                                && other_bottom as f32 >= min_y as f32 - gap * 0.6
+                                && !score.notes.iter().any(|note| {
+                                    note.x >= (left + other_left) as f32
+                                        && note.x <= (left + other_right + 1) as f32
+                                        && note.y >= (top + other_top) as f32
+                                        && note.y <= (top + other_bottom + 1) as f32
+                                })
+                        },
+                    ) {
+                        continue;
+                    }
+                    Some((Articulation::Staccato, 0.85))
+                } else if (0.65..=1.5).contains(&width)
+                    && (0.07..=0.25).contains(&height)
+                    && width / height >= 3.0
+                    && density >= 0.8
+                {
+                    Some((Articulation::Tenuto, 0.9))
+                } else {
+                    templates
+                        .iter()
+                        .filter_map(|(kind, template)| {
+                            let size_ok = match kind {
+                                Articulation::Accent => {
+                                    (0.65..=1.9).contains(&width) && (0.25..=1.2).contains(&height)
+                                }
+                                Articulation::Staccatissimo => {
+                                    (0.1..=0.8).contains(&width) && (0.35..=1.6).contains(&height)
+                                }
+                                Articulation::Marcato | Articulation::MarcatoStaccato => {
+                                    (0.4..=1.5).contains(&width) && (0.45..=2.0).contains(&height)
+                                }
+                                _ => (0.5..=2.0).contains(&width) && (0.3..=2.0).contains(&height),
+                            };
+                            let aspect = width
+                                / height
+                                / (template.width() as f32 / template.height() as f32);
+                            let aspect_range = if *kind == Articulation::Staccatissimo {
+                                0.55..=1.65
+                            } else {
+                                0.8..=1.25
+                            };
+                            if !size_ok || !aspect_range.contains(&aspect) {
+                                return None;
+                            }
+                            let crop = imageops::crop_imm(
+                                &image,
+                                min_x,
+                                min_y,
+                                max_x - min_x + 1,
+                                max_y - min_y + 1,
+                            )
+                            .to_image();
+                            let mut quality = ink_similarity(&crop, template);
+                            // At a staff line the outermost ink row can be inseparable
+                            // from the line. Compare the correspondingly clipped outline.
+                            let cut = (template.height() as f32 * 0.15).round() as u32;
+                            if cut > 0 && cut < template.height() {
+                                for (edge, from_top) in
+                                    [(bounds.top, true), (bounds.bottom - 1.0, false)]
+                                {
+                                    if staff
+                                        .lines
+                                        .iter()
+                                        .any(|line| (*line - edge).abs() <= gap * 0.18)
+                                    {
+                                        let clipped = imageops::crop_imm(
+                                            template,
+                                            0,
+                                            if from_top { cut } else { 0 },
+                                            template.width(),
+                                            template.height() - cut,
+                                        )
+                                        .to_image();
+                                        quality = quality.max(ink_similarity(&crop, &clipped));
+                                    }
+                                }
+                            }
+                            (quality >= 0.57).then_some((
+                                *kind,
+                                quality
+                                    + if matches!(
+                                        kind,
+                                        Articulation::Portato
+                                            | Articulation::AccentStaccato
+                                            | Articulation::TenutoAccent
+                                            | Articulation::MarcatoStaccato
+                                            | Articulation::Fermata
+                                    ) {
+                                        0.3
+                                    } else {
+                                        0.0
+                                    },
+                            ))
+                        })
+                        .max_by(|first, second| first.1.total_cmp(&second.1))
+                };
+                let Some((kind, quality)) = detected else {
+                    continue;
+                };
+                let nearest = score
+                    .notes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, note)| {
+                        if note.staff != staff_index {
+                            return None;
+                        }
+                        let horizontal = (note.x - center_x).abs() / gap;
+                        let vertical = if center_y < note.y {
+                            note.y - bounds.bottom
+                        } else {
+                            bounds.top - note.y
+                        } / gap;
+                        (horizontal <= 0.6
+                            && (if matches!(kind, Articulation::Staccato | Articulation::Tenuto) {
+                                0.7
+                            } else {
+                                0.45
+                            }..=5.0)
+                                .contains(&vertical))
+                        .then_some((index, vertical + horizontal * 3.0))
+                    })
+                    .min_by(|first, second| first.1.total_cmp(&second.1));
+                if let Some((index, distance)) = nearest
+                    && score.notes[index].staff == staff_index
+                {
+                    let rank = quality - distance * 0.03;
+                    if proposals[index].is_none_or(|(_, previous)| rank > previous) {
+                        proposals[index] = Some((kind, rank));
+                    }
+                }
+            }
+            proposals
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, proposal)| proposal.map(|(kind, _)| (index, kind)))
+                .collect()
+        },
+        |_, _| {},
+    );
+    // Each staff can only propose articulations for its own notes. Keep the
+    // whole score immutable until every worker has finished reading it.
+    for proposals in results {
+        for (index, kind) in proposals {
+            score.notes[index].articulation = kind;
         }
     }
 }
@@ -917,6 +950,9 @@ pub(crate) fn recognize_accidental(
     x: f32,
     y: f32,
 ) -> Option<(i8, SymbolBounds)> {
+    if staff.clef_at(x) == Clef::Percussion {
+        return None;
+    }
     let gap = staff.spacing();
     let mut local = staff.clone();
     local.left = (x - gap * 3.5).max(staff.left);
@@ -928,18 +964,11 @@ pub(crate) fn recognize_accidental(
     let center_y = staff.y_at_pitch(staff.pitch_at(y));
     let normalized_y = (center_y - image.top) * image.scale;
     let mut best: Option<(i8, Match)> = None;
-    for (value, character, anchor) in [
-        (-1, '\u{e260}', 0.78),
-        (0, '\u{e261}', 0.5),
-        (1, '\u{e262}', 0.5),
-    ] {
-        let symbol = resized(&glyph(character), 26.0);
-        let mut template = GrayImage::new(symbol.width() + 6, 32);
-        imageops::overlay(&mut template, &symbol, 3, 3);
-        let anchor = (3.0 + 26.0 * anchor) / 32.0;
-        let found = image.find_filtered(
-            &template,
-            &[2.6, 2.8, 3.0, 3.2, 3.4, 3.6, 3.8],
+    for template in templates::accidentals() {
+        let value = template.value;
+        let anchor = template.anchor;
+        let found = image.find_prepared_filtered(
+            &template.images,
             [
                 0.0,
                 normalized_y - 2.7 * UNIT,
@@ -951,16 +980,12 @@ pub(crate) fn recognize_accidental(
                 (bounds.top + (bounds.bottom - bounds.top) * anchor - center_y).abs() < gap * 0.25
                     && bounds.right - inset <= x - gap * 0.55
                     && bounds.right - inset >= x - gap * 2.0
-                    && ![&staff.header.clef_bounds, &staff.header.time_bounds]
-                        .into_iter()
-                        .flatten()
-                        .chain(staff.header.key_bounds.iter())
-                        .any(|header| {
-                            bounds.left < header.right
-                                && bounds.right > header.left
-                                && bounds.top < header.bottom
-                                && bounds.bottom > header.top
-                        })
+                    && !staff.header.symbol_bounds().any(|header| {
+                        bounds.left < header.right
+                            && bounds.right > header.left
+                            && bounds.top < header.bottom
+                            && bounds.bottom > header.top
+                    })
             },
         );
         if let Some(found) = found.filter(|found| found.quality >= 0.82)
@@ -1066,12 +1091,14 @@ fn hollow_noteheads(binary: &GrayImage, staff: &Staff, prepared: &HeaderImage) -
     holes
         .into_iter()
         .filter(|(x, y, _)| {
+            if notehead_is_excluded(staff, *x, *y) {
+                return false;
+            }
             let center_x = (*x - prepared.left) * prepared.scale;
             let center_y = (*y - prepared.top) * prepared.scale;
             prepared
-                .find_filtered(
-                    &glyph('\u{e0a3}'),
-                    &[0.65, 0.75, 0.85, 0.95, 1.05],
+                .find_prepared_filtered(
+                    templates::open_heads(),
                     [
                         center_x - 1.2 * UNIT,
                         center_y - UNIT,
@@ -1151,23 +1178,10 @@ pub(crate) fn recognize_flags(
         ]
     };
     let mut found = Vec::new();
-    for (count, character, heights) in if direction < 0 {
-        [
-            (1, '\u{e240}', [2.4, 2.8, 3.2]),
-            (2, '\u{e242}', [2.8, 3.2, 3.6]),
-            (3, '\u{e244}', [3.2, 3.6, 4.0]),
-            (4, '\u{e246}', [3.6, 4.0, 4.4]),
-        ]
-    } else {
-        [
-            (1, '\u{e241}', [2.4, 2.8, 3.2]),
-            (2, '\u{e243}', [2.8, 3.2, 3.6]),
-            (3, '\u{e245}', [3.2, 3.6, 4.0]),
-            (4, '\u{e247}', [3.6, 4.0, 4.4]),
-        ]
-    } {
+    for template in templates::flags(direction) {
+        let count = template.count;
         if let Some(found_match) = image
-            .find_filtered(&glyph(character), &heights, search, |bounds| {
+            .find_prepared_filtered(&template.images, search, |bounds| {
                 let edge = if direction < 0 {
                     bounds.top
                 } else {
@@ -1199,55 +1213,11 @@ pub(crate) fn recognize_flags(
 pub(crate) fn recognize_noteheads(binary: &GrayImage, staff: &Staff) -> Vec<Notehead> {
     let image = HeaderImage::region_with_margin(binary, staff, staff.right, 5.0);
     let holes = hollow_noteheads(binary, staff, &image);
+    let search = head_matching::HeadSearch::new(&image, staff, &holes);
     let mut matches = Vec::new();
-    for (kind, character) in [
-        (HeadKind::Filled, '\u{e0a4}'),
-        (HeadKind::Whole, '\u{e0a2}'),
-    ] {
-        let source = glyph(character);
-        for height in [0.65, 0.75, 0.85, 0.95, 1.05] {
-            let head = resized(&source, height * UNIT);
-            let mut template = GrayImage::new(head.width() + 4, head.height() + 4);
-            imageops::overlay(&mut template, &head, 2, 2);
-            if template.width() > image.image.width() || template.height() > image.image.height() {
-                continue;
-            }
-            let scores = match_template(
-                &image.image,
-                &template,
-                MatchTemplateMethod::CrossCorrelationNormalized,
-            );
-            for (x, y, quality) in scores.enumerate_pixels() {
-                let quality = quality[0];
-                let minimum = if kind == HeadKind::Filled { 0.82 } else { 0.74 };
-                if !quality.is_finite() || quality < minimum {
-                    continue;
-                }
-                let center_x =
-                    image.left + (x as f32 + template.width() as f32 / 2.0) / image.scale;
-                let center_y =
-                    image.top + (y as f32 + template.height() as f32 / 2.0) / image.scale;
-                let snapped_y = staff.y_at_pitch(staff.pitch_at(center_y));
-                if (center_y - snapped_y).abs() > staff.spacing() * 0.22 {
-                    continue;
-                }
-                if kind == HeadKind::Filled
-                    && holes.iter().any(|hole| {
-                        (hole.x - center_x).abs() < staff.spacing() * 0.9
-                            && (hole.y - center_y).abs() < staff.spacing() * 0.7
-                    })
-                {
-                    continue;
-                }
-                matches.push((
-                    quality,
-                    Notehead {
-                        x: center_x,
-                        y: center_y,
-                        kind,
-                    },
-                ));
-            }
+    for &(kind, ref images) in templates::heads() {
+        for template in images {
+            matches.extend(search.find(template, kind));
         }
     }
     matches.sort_by(|first, second| second.0.total_cmp(&first.0));
@@ -1365,10 +1335,14 @@ impl HeaderImage {
         let top = (staff.lines[0] - margin * gap).max(0.0) as u32;
         let right = right.min(staff.right).min(binary.width() as f32) as u32;
         let bottom = (staff.lines[4] + margin * gap).min(binary.height() as f32) as u32;
-        let source = imageops::crop_imm(binary, left, top, right - left, bottom - top).to_image();
-        let mut ink = source.clone();
+        let width = (right - left) as usize;
+        let height = bottom - top;
+        let stride = binary.width() as usize;
+        let source = binary.as_raw();
+        let mut pixels = Vec::with_capacity(width * height as usize);
         let offset = (gap * 0.2).ceil() as u32;
-        for (x, y, pixel) in ink.enumerate_pixels_mut() {
+        for y in 0..height {
+            // Staff/ledger-line membership is constant across the whole row.
             let line = staff
                 .lines
                 .iter()
@@ -1377,21 +1351,40 @@ impl HeaderImage {
                     let relative = ((top + y) as f32 - staff.lines[0]) / gap;
                     (relative - relative.round()).abs() * gap <= (gap * 0.12).max(1.0)
                 });
-            let crossing = y >= offset
-                && y + offset < source.height()
-                && if margin > 2.0 {
-                    source.get_pixel(x, y - offset)[0] == 0
-                        || source.get_pixel(x, y + offset)[0] == 0
+            let start = (top + y) as usize * stride + left as usize;
+            let row = &source[start..start + width];
+            if !line {
+                pixels.extend(row.iter().map(|&value| if value == 0 { 255 } else { 0 }));
+            } else if y >= offset && y + offset < height {
+                // Preserve the crop's own border behavior when reading directly
+                // from the original image instead of copying the crop twice.
+                let above = start - offset as usize * stride;
+                let below = start + offset as usize * stride;
+                let above = &source[above..above + width];
+                let below = &source[below..below + width];
+                if margin > 2.0 {
+                    pixels.extend(row.iter().zip(above).zip(below).map(|((&value, &a), &b)| {
+                        if value == 0 && (a == 0 || b == 0) {
+                            255
+                        } else {
+                            0
+                        }
+                    }));
                 } else {
-                    source.get_pixel(x, y - offset)[0] == 0
-                        && source.get_pixel(x, y + offset)[0] == 0
-                };
-            pixel[0] = if source.get_pixel(x, y)[0] == 0 && (!line || crossing) {
-                255
+                    pixels.extend(row.iter().zip(above).zip(below).map(|((&value, &a), &b)| {
+                        if value == 0 && a == 0 && b == 0 {
+                            255
+                        } else {
+                            0
+                        }
+                    }));
+                }
             } else {
-                0
-            };
+                pixels.resize(pixels.len() + width, 0);
+            }
         }
+        let ink = GrayImage::from_raw(width as u32, height, pixels)
+            .expect("recognition region dimensions");
         let scale = UNIT / gap;
         let image = imageops::resize(
             &ink,
@@ -1419,6 +1412,32 @@ impl HeaderImage {
         search: [f32; 4],
         accept: impl Fn(&SymbolBounds) -> bool,
     ) -> Option<Match> {
+        self.find_templates(
+            || {
+                heights
+                    .iter()
+                    .map(|height| resized(template, height * UNIT))
+            },
+            search,
+            accept,
+        )
+    }
+
+    fn find_prepared_filtered(
+        &self,
+        templates: &[GrayImage],
+        search: [f32; 4],
+        accept: impl Fn(&SymbolBounds) -> bool,
+    ) -> Option<Match> {
+        self.find_templates(|| templates.iter(), search, accept)
+    }
+
+    fn find_templates<T: std::borrow::Borrow<GrayImage>, I: IntoIterator<Item = T>>(
+        &self,
+        templates: impl FnOnce() -> I,
+        search: [f32; 4],
+        accept: impl Fn(&SymbolBounds) -> bool,
+    ) -> Option<Match> {
         let left = search[0].max(0.0) as u32;
         let top = search[1].max(0.0) as u32;
         let right = search[2].min(self.image.width() as f32).max(0.0) as u32;
@@ -1431,22 +1450,17 @@ impl HeaderImage {
         if source.pixels().all(|pixel| pixel[0] == 0) {
             return None;
         }
+        let search = correlation::CorrelationSearch::new(&source);
         let mut best: Option<Match> = None;
-        for &height in heights {
-            let template = resized(template, height * UNIT);
+        for template in templates() {
+            let template = template.borrow();
             if template.width() > source.width() || template.height() > source.height() {
                 continue;
             }
-            let scores = match_template(
-                &source,
-                &template,
-                MatchTemplateMethod::CrossCorrelationNormalized,
-            );
-            for (x, y, quality) in scores.enumerate_pixels() {
-                let quality = quality[0];
+            search.for_each(template, |x, y, quality| {
                 if !quality.is_finite() || best.as_ref().is_some_and(|best| best.quality >= quality)
                 {
-                    continue;
+                    return;
                 }
                 let bounds = SymbolBounds {
                     left: self.left + (left + x) as f32 / self.scale,
@@ -1457,7 +1471,7 @@ impl HeaderImage {
                 if accept(&bounds) {
                     best = Some(Match { quality, bounds });
                 }
-            }
+            });
         }
         best
     }
@@ -1634,38 +1648,33 @@ fn recognize_multimeasure_rests(
 }
 
 pub fn recognize_rests(binary: &GrayImage, staff: &Staff, staff_index: usize) -> Vec<Rest> {
+    finish_rests(
+        rest_matches(binary, staff),
+        recognize_multimeasure_rests(binary, staff, staff_index),
+        staff,
+        staff_index,
+    )
+}
+
+type RestMatch = (f32, Duration, SymbolBounds);
+
+fn rest_matches(binary: &GrayImage, staff: &Staff) -> Vec<RestMatch> {
     let image = HeaderImage::region(binary, staff, staff.right);
     let extended = HeaderImage::region_with_margin(binary, staff, staff.right, 3.0);
+    let image_search = rest_matching::RestSearch::new(&image.image);
+    let extended_search = rest_matching::RestSearch::new(&extended.image);
     let mut matches = Vec::new();
-    for (duration, character, heights, position) in [
-        (Duration::Whole, '\u{e4e3}', 3..=5, 1.2),
-        (Duration::Half, '\u{e4e4}', 3..=5, 1.5),
-        (Duration::Quarter, '\u{e4e5}', 26..=32, 0.5),
-        (Duration::Eighth, '\u{e4e6}', 15..=23, 1.0),
-        (Duration::Sixteenth, '\u{e4e7}', 23..=35, 0.5),
-        (Duration::ThirtySecond, '\u{e4e8}', 31..=43, 0.0),
-        (Duration::SixtyFourth, '\u{e4e9}', 40..=55, -0.5),
-    ] {
+    for family in templates::rests() {
+        let duration = family.duration;
+        let position = family.position;
         // Tall, displaced rests need room below the staff. Keep the original
         // staff-line cleanup for the rectangular whole- and half-rest shapes.
-        let image = if duration.flag_count() > 0 {
-            &extended
+        let (image, search) = if duration.flag_count() > 0 {
+            (&extended, &extended_search)
         } else {
-            &image
+            (&image, &image_search)
         };
-        let template = glyph(character);
-        for height in heights {
-            let height = height as f32 / 10.0;
-            let templates = if matches!(duration, Duration::Whole | Duration::Half) {
-                [10, 12, 14, 16]
-                    .into_iter()
-                    .map(|width| {
-                        GrayImage::from_pixel(width, (height * UNIT).round() as u32, Luma([255]))
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                vec![resized(&template, height * UNIT)]
-            };
+        for &(height, ref templates) in &family.sizes {
             for template in templates {
                 if template.width() > image.image.width()
                     || template.height() > image.image.height()
@@ -1680,78 +1689,65 @@ pub fn recognize_rests(binary: &GrayImage, staff: &Staff, staff_index: usize) ->
                 if bottom - top < template.height() {
                     continue;
                 }
-                let source =
-                    imageops::crop_imm(&image.image, 0, top, image.image.width(), bottom - top)
-                        .to_image();
-                let scores = match_template(
-                    &source,
-                    &template,
-                    MatchTemplateMethod::CrossCorrelationNormalized,
-                );
-                for (x, y, quality) in scores.enumerate_pixels() {
-                    let quality = quality[0];
-                    let minimum = match duration.flag_count() {
-                        1 => 0.78,
-                        2..=4 => 0.82,
-                        _ => 0.86,
-                    };
-                    if !quality.is_finite() || quality < minimum {
-                        continue;
-                    }
-                    let bounds = SymbolBounds {
-                        left: image.left + x as f32 / image.scale,
-                        top: image.top + (top + y) as f32 / image.scale,
-                        right: image.left + (x + template.width()) as f32 / image.scale,
-                        bottom: image.top + (top + y + template.height()) as f32 / image.scale,
-                    };
-                    let center = (
-                        (bounds.left + bounds.right) / 2.0,
-                        (bounds.top + bounds.bottom) / 2.0,
-                    );
-                    let relative_top = (bounds.top - staff.lines[0]) / staff.spacing();
-                    if (duration == Duration::Whole && !(0.95..=1.3).contains(&relative_top))
-                        || (duration == Duration::Half && !(1.4..=1.7).contains(&relative_top))
-                    {
-                        continue;
-                    }
-                    if [&staff.header.clef_bounds, &staff.header.time_bounds]
-                        .into_iter()
-                        .flatten()
-                        .chain(staff.header.key_bounds.iter())
-                        .any(|symbol| symbol.contains(center.0, center.1))
-                    {
-                        continue;
-                    }
-                    let mut outside = 0;
-                    let margin = if matches!(duration, Duration::Whole | Duration::Half) {
-                        4
-                    } else {
-                        2
-                    };
-                    for border_y in (top + y).saturating_sub(margin)
-                        ..(top + y + template.height() + margin).min(image.image.height())
-                    {
-                        for border_x in x.saturating_sub(margin)
-                            ..(x + template.width() + margin).min(image.image.width())
+                let minimum = match duration.flag_count() {
+                    1 => 0.78,
+                    2..=4 => 0.82,
+                    _ => 0.86,
+                };
+                let bounds_at = |x, y| SymbolBounds {
+                    left: image.left + x as f32 / image.scale,
+                    top: image.top + y as f32 / image.scale,
+                    right: image.left + (x + template.width()) as f32 / image.scale,
+                    bottom: image.top + (y + template.height()) as f32 / image.scale,
+                };
+                let margin = if matches!(duration, Duration::Whole | Duration::Half) {
+                    4
+                } else {
+                    2
+                };
+                let candidates = search.find(
+                    template,
+                    top..bottom,
+                    margin,
+                    if duration == Duration::Eighth { 7 } else { 3 },
+                    minimum,
+                    |x, y| {
+                        let bounds = bounds_at(x, y);
+                        let center = (
+                            (bounds.left + bounds.right) / 2.0,
+                            (bounds.top + bounds.bottom) / 2.0,
+                        );
+                        let relative_top = (bounds.top - staff.lines[0]) / staff.spacing();
+                        if (duration == Duration::Whole && !(0.95..=1.3).contains(&relative_top))
+                            || (duration == Duration::Half && !(1.4..=1.7).contains(&relative_top))
                         {
-                            if (border_x < x
-                                || border_x >= x + template.width()
-                                || border_y < top + y
-                                || border_y >= top + y + template.height())
-                                && image.image.get_pixel(border_x, border_y)[0] > 127
-                            {
-                                outside += 1;
-                            }
+                            return false;
                         }
-                    }
-                    if outside > if duration == Duration::Eighth { 7 } else { 3 } {
-                        continue;
-                    }
-                    matches.push((quality, duration, bounds));
+                        if staff
+                            .header
+                            .symbol_bounds()
+                            .any(|symbol| symbol.contains(center.0, center.1))
+                        {
+                            return false;
+                        }
+                        true
+                    },
+                );
+                for (x, y, quality) in candidates {
+                    matches.push((quality, duration, bounds_at(x, y)));
                 }
             }
         }
     }
+    matches
+}
+
+fn finish_rests(
+    mut matches: Vec<RestMatch>,
+    mut rests: Vec<Rest>,
+    staff: &Staff,
+    staff_index: usize,
+) -> Vec<Rest> {
     // A short template can match only the lower hooks of a longer rest.
     // Require comparable quality so a weak, oversized match cannot replace
     // a clearly recognized shorter rest.
@@ -1774,7 +1770,6 @@ pub fn recognize_rests(binary: &GrayImage, staff: &Staff, staff_index: usize) ->
                 })
     });
     matches.sort_by(|first, second| second.0.total_cmp(&first.0));
-    let mut rests = recognize_multimeasure_rests(binary, staff, staff_index);
     for (_, duration, bounds) in matches {
         let x = (bounds.left + bounds.right) / 2.0;
         let y = (bounds.top + bounds.bottom) / 2.0;
@@ -1893,8 +1888,30 @@ fn recognize_header_at(binary: &GrayImage, staff: &Staff) -> StaffHeader {
                     align_local_staff(binary, &mut local);
                 }
                 let image = HeaderImage::region_with_margin(binary, &local, local.right, margin);
-                let header = recognize_header_image(&image, &local);
+                let mut header = recognize_header_image(&image, &local);
                 if header.clef != Clef::Unknown {
+                    // A readable clef does not imply that the global line peaks
+                    // also align the thinner key-signature strokes beside it.
+                    // Retry only the missing key, preserving the clef, meter,
+                    // original staff geometry and all confidence thresholds.
+                    if header.key_signature.is_none() && header.clef != Clef::Percussion {
+                        let mut aligned = local.clone();
+                        align_local_staff(binary, &mut aligned);
+                        for margin in [2.0, 2.5] {
+                            let image = HeaderImage::region_with_margin(
+                                binary,
+                                &aligned,
+                                aligned.right,
+                                margin,
+                            );
+                            let (key, bounds) = recognize_key(&image, &aligned, &header);
+                            if key.is_some() {
+                                header.key_signature = key;
+                                header.key_bounds = bounds;
+                                break;
+                            }
+                        }
+                    }
                     return recognize_octave(binary, staff, header);
                 }
             }
@@ -1949,6 +1966,54 @@ fn recognize_header_image(image: &HeaderImage, staff: &Staff) -> StaffHeader {
         ..Default::default()
     };
     let top = image.staff_top;
+    let percussion = ['\u{e069}', '\u{e06a}']
+        .into_iter()
+        .filter_map(|character| {
+            image
+                .find_filtered(
+                    &glyph(character),
+                    &[1.7, 1.8, 1.9, 2.0, 2.1, 2.2, 2.3],
+                    [0.0, top + 0.5 * UNIT, 6.0 * UNIT, top + 3.5 * UNIT],
+                    |bounds| {
+                        if ((bounds.top + bounds.bottom) * 0.5 - staff.lines[2]).abs()
+                            > staff.spacing() * 0.35
+                        {
+                            return false;
+                        }
+                        // A long double bar can match the short parallel strokes.
+                        // Require both vertical ends of the clef to be detached.
+                        let left =
+                            ((bounds.left - image.left) * image.scale).round().max(0.0) as u32;
+                        let right = ((bounds.right - image.left) * image.scale)
+                            .round()
+                            .min(image.image.width() as f32)
+                            as u32;
+                        let upper =
+                            ((bounds.top - image.top) * image.scale).round().max(0.0) as u32;
+                        let lower = ((bounds.bottom - image.top) * image.scale)
+                            .round()
+                            .min(image.image.height() as f32)
+                            as u32;
+                        for rows in [
+                            upper.saturating_sub(5)..upper.saturating_sub(2),
+                            (lower + 2).min(image.image.height())
+                                ..(lower + 5).min(image.image.height()),
+                        ] {
+                            if rows
+                                .flat_map(|y| (left..right).map(move |x| (x, y)))
+                                .filter(|&(x, y)| image.image.get_pixel(x, y)[0] > 127)
+                                .count()
+                                > 2
+                            {
+                                return false;
+                            }
+                        }
+                        true
+                    },
+                )
+                .filter(|found| found.quality >= 0.9)
+        })
+        .max_by(|a, b| a.quality.total_cmp(&b.quality));
     let bass = image.find(
         &glyph('\u{e062}'),
         &[
@@ -1979,10 +2044,14 @@ fn recognize_header_image(image: &HeaderImage, staff: &Staff) -> StaffHeader {
             )
         })
         .max_by(|first, second| first.quality.total_cmp(&second.quality));
-    let mut clefs: Vec<_> = [(Clef::Bass, bass), (Clef::Treble, treble)]
-        .into_iter()
-        .filter_map(|(clef, found)| found.map(|found| (clef, found)))
-        .collect();
+    let mut clefs: Vec<_> = [
+        (Clef::Bass, bass),
+        (Clef::Treble, treble),
+        (Clef::Percussion, percussion),
+    ]
+    .into_iter()
+    .filter_map(|(clef, found)| found.map(|found| (clef, found)))
+    .collect();
     clefs.sort_by(|first, second| second.1.quality.total_cmp(&first.1.quality));
     let Some((clef, found)) = clefs.first() else {
         return header;
@@ -2102,9 +2171,11 @@ fn recognize_header_image(image: &HeaderImage, staff: &Staff) -> StaffHeader {
         header.time_signature = Some(*meter);
         header.time_bounds = Some(found.bounds.clone());
     }
-    let (key_signature, key_bounds) = recognize_key(image, staff, &header);
-    header.key_signature = key_signature;
-    header.key_bounds = key_bounds;
+    if header.clef != Clef::Percussion {
+        let (key_signature, key_bounds) = recognize_key(image, staff, &header);
+        header.key_signature = key_signature;
+        header.key_bounds = key_bounds;
+    }
     header
 }
 
@@ -2267,9 +2338,11 @@ pub(crate) fn recognize_time_changes(
 ) -> Vec<TimeChange> {
     let templates = time_changes::templates();
     let gap = staff.spacing();
-    let header_end = [&staff.header.clef_bounds, &staff.header.time_bounds]
-        .into_iter()
-        .flatten()
+    let header_end = staff
+        .header
+        .clef_bounds
+        .iter()
+        .chain(staff.header.time_bounds.iter())
         .chain(staff.header.key_bounds.iter())
         .map(|bounds| bounds.right)
         .fold(staff.left, f32::max);
@@ -2370,8 +2443,11 @@ pub(crate) fn recognize_key_changes(
     staff: &Staff,
     staff_index: usize,
     bars: &[Barline],
+    clef_keys: &[KeyChange],
 ) -> Vec<KeyChange> {
-    if staff.header.clef == Clef::Unknown {
+    if matches!(staff.header.clef, Clef::Unknown | Clef::Percussion)
+        && staff.header.clef_changes.is_empty()
+    {
         return vec![];
     }
     let mut previous = staff.header.key_signature.unwrap_or_default();
@@ -2385,13 +2461,27 @@ pub(crate) fn recognize_key_changes(
     let mut bars: Vec<_> = bars.iter().filter(|bar| bar.staff == staff_index).collect();
     bars.sort_by(|first, second| first.x.total_cmp(&second.x));
     let mut changes = Vec::new();
+    let mut clef_keys: Vec<_> = clef_keys
+        .iter()
+        .filter(|key| key.staff == staff_index)
+        .collect();
+    clef_keys.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let mut clef_key_index = 0;
     for bar in bars {
+        while clef_key_index < clef_keys.len() && clef_keys[clef_key_index].x <= bar.x {
+            previous = clef_keys[clef_key_index].key_signature;
+            clef_key_index += 1;
+        }
         if staff.right - bar.x < staff.spacing() * 3.0 {
             continue;
         }
         let mut local = staff.clone();
         local.left = bar.x + staff.spacing() * 0.15;
         local.right = (bar.x + staff.spacing() * 15.0).min(staff.right);
+        local.header.clef = staff.clef_at(bar.x);
+        if matches!(local.header.clef, Clef::Unknown | Clef::Percussion) {
+            continue;
+        }
         let image = HeaderImage::region(binary, &local, local.right);
         let mut candidates = Vec::new();
         for fifths in -7_i8..=7 {
@@ -2428,7 +2518,7 @@ pub(crate) fn recognize_key_changes(
                 if sequence.len() < 2 {
                     continue;
                 }
-                if let Some((quality, bounds)) = key_sequence(&image, staff, 0.0, &sequence) {
+                if let Some((quality, bounds)) = key_sequence(&image, &local, 0.0, &sequence) {
                     candidates.push((bounds.len(), quality, fifths, bounds));
                 }
             }
@@ -2456,6 +2546,7 @@ pub(crate) fn recognize_key_changes(
 pub(crate) fn draw_demo_header(image: &mut GrayImage, top: u32, clef: Clef) {
     let (character, height, clef_top) = match clef {
         Clef::Bass => ('\u{e062}', 3.6 * 16.0, top - 2),
+        Clef::Percussion => ('\u{e069}', 2.0 * 16.0, top + 16),
         _ => ('\u{e050}', 6.4 * 16.0, top - 24),
     };
     let mut symbols = vec![(resized(&glyph(character), height), 75, clef_top)];
@@ -2478,6 +2569,67 @@ pub(crate) fn draw_demo_header(image: &mut GrayImage, top: u32, clef: Clef) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percussion_clefs_survive_scaling_and_long_double_bars_are_not_clefs() {
+        for character in ['\u{e069}', '\u{e06a}'] {
+            for scale in [0.75, 1.0, 1.4] {
+                for is_barline in [false, true] {
+                    let mut image = GrayImage::from_pixel(350, 220, Luma([255]));
+                    for y in [60, 80, 100, 120, 140] {
+                        for x in 20..330 {
+                            image.put_pixel(x, y, Luma([0]));
+                        }
+                    }
+                    if is_barline {
+                        for y in 60..=140 {
+                            for x in [40, 41, 42, 50, 51, 52] {
+                                image.put_pixel(x, y, Luma([0]));
+                            }
+                        }
+                    } else {
+                        let glyph = resized(&glyph(character), 40.0);
+                        for (x, y, pixel) in glyph.enumerate_pixels() {
+                            if pixel[0] > 127 {
+                                image.put_pixel(40 + x, 80 + y, Luma([0]));
+                            }
+                        }
+                    }
+                    let image = imageops::resize(
+                        &image,
+                        (350.0 * scale) as u32,
+                        (220.0 * scale) as u32,
+                        FilterType::Triangle,
+                    );
+                    let binary = imageproc::contrast::threshold(
+                        &image,
+                        170,
+                        imageproc::contrast::ThresholdType::Binary,
+                    );
+                    let staff = Staff {
+                        lines: [60.0, 80.0, 100.0, 120.0, 140.0].map(|y| y * scale),
+                        left: 20.0 * scale,
+                        right: 330.0 * scale,
+                        header: StaffHeader::default(),
+                    };
+                    let header = recognize_header(&binary, &staff);
+                    assert_eq!(
+                        header.clef,
+                        if is_barline {
+                            Clef::Unknown
+                        } else {
+                            Clef::Percussion
+                        },
+                        "{character:?}, scale {scale}, barline {is_barline}: {header:?}"
+                    );
+                    assert!(header.key_signature.is_none());
+                    if !is_barline {
+                        assert!(header.clef_bounds.is_some());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn ending_labels_keep_multiple_and_multidigit_passes_and_uncertain_text() {
@@ -2982,6 +3134,88 @@ mod tests {
     }
 
     #[test]
+    fn articulation_workers_preserve_nearest_notes_existing_marks_and_exports() {
+        for scale in [0.75, 1.0, 1.4] {
+            let mut image = GrayImage::from_pixel(700, 1260, Luma([255]));
+            let mut original = Score {
+                staves: (0..4)
+                    .map(|row| Staff {
+                        lines: [140.0, 160.0, 180.0, 200.0, 220.0]
+                            .map(|line| (line + row as f32 * 300.0) * scale),
+                        left: 20.0 * scale,
+                        right: 680.0 * scale,
+                        header: StaffHeader::default(),
+                    })
+                    .collect(),
+                ..Score::default()
+            };
+            let mut expected = Vec::new();
+            for row in [0, 2, 3] {
+                let offset = row * 300;
+                imageproc::drawing::draw_filled_rect_mut(
+                    &mut image,
+                    imageproc::rect::Rect::at(410, 90 + offset).of_size(20, 3),
+                    Luma([0]),
+                );
+                imageproc::drawing::draw_filled_circle_mut(
+                    &mut image,
+                    (250, 90 + offset),
+                    3,
+                    Luma([0]),
+                );
+                for (x, y, kind) in [
+                    (420.0, 190.0, Articulation::Tenuto),
+                    (420.0, 210.0, Articulation::None),
+                    (455.0, 190.0, Articulation::None),
+                    (250.0, 190.0, Articulation::Staccato),
+                    (600.0, 190.0, Articulation::Marcato),
+                ] {
+                    original.add_note(x * scale, (y + offset as f32) * scale);
+                    if kind == Articulation::Marcato {
+                        original.notes.last_mut().unwrap().articulation = kind;
+                    }
+                    expected.push(kind);
+                }
+            }
+            let image = imageops::resize(
+                &image,
+                (image.width() as f32 * scale) as u32,
+                (image.height() as f32 * scale) as u32,
+                FilterType::Triangle,
+            );
+            let recognize = |workers| {
+                let mut score = original.clone();
+                recognize_articulations_with_workers(&image, &mut score, workers);
+                assert_eq!(
+                    score
+                        .notes
+                        .iter()
+                        .map(|note| note.articulation)
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "scale={scale}, workers={workers}"
+                );
+                score.validate().unwrap();
+                score
+            };
+            let serial = recognize(1);
+            let parallel = recognize(2);
+            assert_eq!(
+                serde_json::to_vec(&serial).unwrap(),
+                serde_json::to_vec(&parallel).unwrap()
+            );
+            assert_eq!(
+                crate::musicxml::export_pages(&[&serial], "Articulation workers")
+                    .unwrap()
+                    .xml,
+                crate::musicxml::export_pages(&[&parallel], "Articulation workers")
+                    .unwrap()
+                    .xml,
+            );
+        }
+    }
+
+    #[test]
     fn articulation_is_assigned_to_one_nearest_note_and_excludes_known_symbols() {
         let mut image = GrayImage::from_pixel(700, 360, Luma([255]));
         imageproc::drawing::draw_filled_rect_mut(
@@ -3010,6 +3244,28 @@ mod tests {
                 .map(|note| note.articulation)
                 .collect::<Vec<_>>(),
             vec![Articulation::Tenuto, Articulation::None, Articulation::None]
+        );
+        let mut with_empty_row = original.clone();
+        let mut empty_staff = with_empty_row.staves[0].clone();
+        empty_staff.lines = empty_staff.lines.map(|line| line - 90.0);
+        with_empty_row.staves.insert(0, empty_staff);
+        for note in &mut with_empty_row.notes {
+            note.staff = 1;
+        }
+        // Both search crops contain the same mark, but only the lower row has
+        // notes. The empty row must not hide that mark or change its assignment.
+        recognize_articulations(&image, &mut with_empty_row);
+        assert_eq!(
+            with_empty_row
+                .notes
+                .iter()
+                .map(|note| note.articulation)
+                .collect::<Vec<_>>(),
+            score
+                .notes
+                .iter()
+                .map(|note| note.articulation)
+                .collect::<Vec<_>>()
         );
         score = original;
         score.add_rest(420.0, 90.0, Duration::Half);
@@ -3824,6 +4080,19 @@ mod tests {
                     staff.header.key_bounds.len(),
                     fifths.unsigned_abs() as usize
                 );
+                for offset in [-4.0, 4.0] {
+                    let mut biased = staff.clone();
+                    biased.lines = biased.lines.map(|line| line + offset);
+                    let header = recognize_header(&image, &biased);
+                    assert_eq!(header.clef, clef);
+                    assert_eq!(
+                        header.key_signature,
+                        Some(KeySignature { fifths }),
+                        "{clef:?}, {fifths}, line offset {offset}: {header:?}"
+                    );
+                    assert_eq!(header.key_bounds.len(), fifths.unsigned_abs() as usize);
+                    assert_eq!(biased.lines, staff.lines.map(|line| line + offset));
+                }
             }
         }
     }
@@ -4037,7 +4306,7 @@ mod tests {
             for scale in [0.65, 1.0, 1.3] {
                 for (previous, next, sequence) in &cases {
                     let (image, staff, bars) = fixture(clef, *previous, sequence, 28, scale);
-                    let changes = recognize_key_changes(&image, &staff, 0, &bars);
+                    let changes = recognize_key_changes(&image, &staff, 0, &bars, &[]);
                     assert_eq!(
                         changes.len(),
                         1,
@@ -4048,7 +4317,7 @@ mod tests {
                         "{clef:?}, {previous}->{next}, scale {scale}"
                     );
                     assert_eq!(changes[0].bounds.len(), sequence.len());
-                    assert!(recognize_key_changes(&image, &staff, 0, &[]).is_empty());
+                    assert!(recognize_key_changes(&image, &staff, 0, &[], &[]).is_empty());
                 }
                 for (previous, sequence, spacing) in [
                     (0, vec![('\u{e260}', 2.0)], 28),
@@ -4059,7 +4328,7 @@ mod tests {
                 ] {
                     let (image, staff, bars) = fixture(clef, previous, &sequence, spacing, scale);
                     assert!(
-                        recognize_key_changes(&image, &staff, 0, &bars).is_empty(),
+                        recognize_key_changes(&image, &staff, 0, &bars, &[]).is_empty(),
                         "{clef:?}, scale {scale}, {sequence:?}"
                     );
                 }
@@ -4180,6 +4449,144 @@ mod tests {
             }
         }
         assert_eq!(recognize_header(&image, &staff).clef, Clef::Treble8vb);
+    }
+
+    #[test]
+    fn dense_neighboring_headers_are_never_notes_and_keep_real_ledger_notes() {
+        for fifths in [-2, 2] {
+            let mut page = GrayImage::from_pixel(700, 560, Luma([255]));
+            let mut expected = Vec::new();
+            for row in 0..3 {
+                let clef = if row == 1 { Clef::Bass } else { Clef::Treble };
+                let (mut image, staff) = printed_header(
+                    if clef == Clef::Bass {
+                        '\u{e062}'
+                    } else {
+                        '\u{e050}'
+                    },
+                    if clef == Clef::Bass { 3.6 } else { 6.4 },
+                    TimeSignature::Common,
+                );
+                // Place two key signs followed by a numeric meter with loops.
+                for y in 0..image.height() {
+                    for x in 100..image.width() {
+                        image.put_pixel(x, y, Luma([255]));
+                    }
+                }
+                let (positions, character, anchor, height) = if fifths > 0 {
+                    ([0.0, 1.5], '\u{e262}', 0.5, 54.0)
+                } else {
+                    ([2.0, 0.5], '\u{e260}', 0.78, 52.0)
+                };
+                for (index, position) in positions.into_iter().enumerate() {
+                    let position = position + if clef == Clef::Bass { 1.0 } else { 0.0 };
+                    let top = (staff.lines[0] + position * 20.0 - anchor * height).round() as u32;
+                    for (x, y, pixel) in resized(&glyph(character), height).enumerate_pixels() {
+                        if pixel[0] > 127 {
+                            image.put_pixel(115 + index as u32 * 28 + x, top + y, Luma([0]));
+                        }
+                    }
+                }
+                let meter = resized(
+                    &meter_template(TimeSignature::Meter {
+                        beats: 4,
+                        beat_unit: 4,
+                    }),
+                    78.0,
+                );
+                for (x, y, pixel) in meter.enumerate_pixels() {
+                    if pixel[0] > 127 {
+                        image.put_pixel(230 + x, 71 + y, Luma([0]));
+                    }
+                }
+                for &line in &staff.lines {
+                    for x in 20..680 {
+                        image.put_pixel(x, line as u32, Luma([0]));
+                    }
+                }
+                for (x, y) in [(300, 130), (440, 110), (580, 30)] {
+                    imageproc::drawing::draw_filled_ellipse_mut(
+                        &mut image,
+                        (x, y),
+                        12,
+                        7,
+                        Luma([0]),
+                    );
+                    for stem_y in y..y + 60 {
+                        image.put_pixel((x - 11) as u32, stem_y as u32, Luma([0]));
+                    }
+                    if y == 30 {
+                        for ledger in [30, 50] {
+                            for ledger_x in x - 18..=x + 18 {
+                                image.put_pixel(ledger_x as u32, ledger, Luma([0]));
+                            }
+                        }
+                    }
+                    expected.push((row, x as f32, (y + row * 160) as f32));
+                }
+                for (x, y, pixel) in image.enumerate_pixels() {
+                    if pixel[0] < 128 {
+                        page.put_pixel(x, y + row as u32 * 160, *pixel);
+                    }
+                }
+            }
+            for scale in [0.8, 1.25] {
+                let image = imageops::resize(
+                    &page,
+                    (page.width() as f32 * scale) as u32,
+                    (page.height() as f32 * scale) as u32,
+                    FilterType::Triangle,
+                );
+                let score = crate::recognition::recognize(&image);
+                assert_eq!(score.staves.len(), 3);
+                for staff in &score.staves {
+                    assert_ne!(staff.header.clef, Clef::Unknown);
+                    assert_eq!(staff.header.key_signature, Some(KeySignature { fifths }));
+                    assert_eq!(staff.header.key_bounds.len(), 2);
+                    assert!(staff.header.time_bounds.is_some());
+                }
+                let symbols: Vec<_> = score
+                    .staves
+                    .iter()
+                    .flat_map(|staff| staff.header.symbol_bounds())
+                    .collect();
+                for note in &score.notes {
+                    assert!(
+                        symbols
+                            .iter()
+                            .all(|bounds| !bounds.contains(note.x, note.y)),
+                        "{fifths}, scale {scale}: note on a recognized symbol: {note:?}"
+                    );
+                }
+                for rest in &score.rests {
+                    assert!(
+                        symbols
+                            .iter()
+                            .all(|bounds| !bounds.contains(rest.x, rest.y))
+                    );
+                }
+                // Ledger positions can be visible in both neighboring search
+                // windows. Check exclusion and retention independently of that
+                // separate staff-assignment ambiguity.
+                for note in &score.notes {
+                    assert!(
+                        expected
+                            .iter()
+                            .any(|&(_, x, y)| (note.x / scale - x).abs() < 5.0
+                                && (note.y / scale - y).abs() < 5.0),
+                        "unexpected note: {note:?}; {fifths}, scale {scale}"
+                    );
+                }
+                for &(row, x, y) in &expected {
+                    assert!(
+                        score.notes.iter().any(|note| note.staff == row as usize
+                            && (note.x / scale - x).abs() < 5.0
+                            && (note.y / scale - y).abs() < 5.0),
+                        "missing real note at {x},{y}; {fifths}, scale {scale}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

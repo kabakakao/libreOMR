@@ -23,20 +23,7 @@ pub(super) fn curves(
         ((bottom - top) as f32 * scale).round().max(1.0) as u32,
         imageops::FilterType::Triangle,
     );
-    for (x, y, pixel) in local.enumerate_pixels_mut() {
-        let row = top as f32 + y as f32 / scale;
-        let column = left as f32 + x as f32 / scale;
-        let line = staff
-            .lines
-            .iter()
-            .any(|line| (row - line).abs() < gap * 0.12);
-        let crossing = ink(image, column, row - gap * 0.22) && ink(image, column, row + gap * 0.22);
-        pixel[0] = if pixel[0] < 180 && (!line || crossing) {
-            0
-        } else {
-            255
-        };
-    }
+    preparation::curve_mask(image, staff, [left, top], scale, 180, &mut local);
     let labels = connected_components(&local, Connectivity::Eight, Luma([255]));
     let maximum = labels.pixels().map(|p| p[0]).max().unwrap_or(0) as usize;
     let mut components = vec![(u32::MAX, u32::MAX, 0, 0); maximum + 1];

@@ -1306,7 +1306,7 @@ impl App {
                         .expect("staff exists");
                     let note = &mut self.page.score.notes[index];
                     note.duration = duration;
-                    note.y = self.page.score.staves[note.staff].y_at_pitch(note.pitch);
+                    note.y = self.page.score.staves[note.staff].y_at_pitch_x(note.x, note.pitch);
                     Object::Note(index)
                 }
                 Insert::Rest(duration) => Object::Rest(
@@ -1743,8 +1743,8 @@ impl App {
                 let staff = &self.page.score.staves[original.staff];
                 let note = &mut self.page.score.notes[index];
                 note.x = (original.x + delta.x).clamp(staff.left, staff.right);
-                note.pitch = staff.pitch_at(original.y + delta.y).clamp(0, 69);
-                note.y = staff.y_at_pitch(note.pitch);
+                note.pitch = staff.pitch_at_x(note.x, original.y + delta.y).clamp(0, 69);
+                note.y = staff.y_at_pitch_x(note.x, note.pitch);
                 note.confirmed = true;
                 self.page.score.recompute_accidentals();
             }
@@ -4644,6 +4644,58 @@ impl App {
                     });
             });
         }
+        ui.collapsing(i18n::tr("Clef changes"), |ui| {
+            let staff = &self.page.score.staves[self.page.selected_staff];
+            let mut remove = None;
+            for (index, change) in header.clef_changes.iter_mut().enumerate() {
+                ui.push_id(("clef_change", index), |ui| {
+                    let before = change.clone();
+                    ui.add(
+                        egui::DragValue::new(&mut change.x)
+                            .range(staff.left..=staff.right)
+                            .prefix("X: "),
+                    );
+                    Self::inspector_combo(ui, i18n::tr("Clef"))
+                        .selected_text(change.clef.label())
+                        .show_ui(ui, |ui| {
+                            for clef in Clef::ALL.into_iter().filter(|clef| *clef != Clef::Unknown)
+                            {
+                                ui.selectable_value(&mut change.clef, clef, clef.label());
+                            }
+                        });
+                    ui.checkbox(&mut change.confirmed, i18n::tr("Reviewed"));
+                    if change.x != before.x || change.clef != before.clef {
+                        change.bounds = None;
+                        change.confirmed = true;
+                    }
+                    if ui.button(i18n::tr("Delete")).clicked() {
+                        remove = Some(index);
+                    }
+                    ui.separator();
+                });
+            }
+            if let Some(index) = remove {
+                header.clef_changes.remove(index);
+            }
+            if ui.button(i18n::tr("Add clef change")).clicked() {
+                let mut x = (staff.left + staff.right) * 0.5;
+                while header
+                    .clef_changes
+                    .iter()
+                    .any(|change| (change.x - x).abs() < 0.1)
+                {
+                    x += 1.0;
+                }
+                if x <= staff.right {
+                    header.clef_changes.push(libreomr::model::ClefChange {
+                        x,
+                        clef: Clef::Treble,
+                        bounds: None,
+                        confirmed: true,
+                    });
+                }
+            }
+        });
         ui.checkbox(
             &mut header.confirmed,
             i18n::tr("Staff information reviewed"),
@@ -4877,7 +4929,7 @@ impl App {
                 self.snapshot();
                 if note.pitch != self.page.score.notes[index].pitch {
                     let staff = &self.page.score.staves[note.staff];
-                    note.y = staff.y_at_pitch(note.pitch);
+                    note.y = staff.y_at_pitch_x(note.x, note.pitch);
                 }
                 self.page.active_voice = note.voice;
                 self.page.score.notes[index] = note;
@@ -5370,6 +5422,7 @@ impl App {
                                 Clef::Bass => i18n::tr("Bass"),
                                 Clef::Treble => i18n::tr("Treble"),
                                 Clef::Treble8vb => i18n::tr("Treble clef (octave below)"),
+                                Clef::Percussion => i18n::tr("Percussion"),
                                 Clef::Unknown => "?",
                             };
                             let time_label = staff
@@ -5396,6 +5449,27 @@ impl App {
                                         symbol_rect.left_top() - Vec2::new(0.0, 3.0),
                                         egui::Align2::LEFT_BOTTOM,
                                         label,
+                                        egui::FontId::proportional(12.0),
+                                        color,
+                                    );
+                                }
+                            }
+                            for change in &staff.header.clef_changes {
+                                if let Some(bounds) = &change.bounds {
+                                    let symbol_rect = Rect::from_min_max(
+                                        map(bounds.left, bounds.top),
+                                        map(bounds.right, bounds.bottom),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        symbol_rect,
+                                        2.0_f32,
+                                        Stroke::new(2.0_f32, color),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                    ui.painter().text(
+                                        symbol_rect.left_top() - Vec2::new(0.0, 3.0),
+                                        egui::Align2::LEFT_BOTTOM,
+                                        change.clef.label(),
                                         egui::FontId::proportional(12.0),
                                         color,
                                     );
@@ -8118,6 +8192,78 @@ mod tests {
             dirty: false,
             status: String::new(),
             status_error: false,
+        }
+    }
+
+    #[test]
+    fn inline_clef_change_controls_add_delete_and_undo_at_compact_widths() {
+        for size in [Vec2::new(280.0, 650.0), Vec2::new(380.0, 820.0)] {
+            let context = egui::Context::default();
+            context.style_mut(|style| style.animation_time = 0.0);
+            let mut app = demo_app();
+            let before = serde_json::to_value(&app.page.score).unwrap();
+            let render = |app: &mut App, events| {
+                context.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| app.staff_editor(ui));
+                    },
+                )
+            };
+            let find = |output: &egui::FullOutput, label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            let bounds = shape.shape.visual_bounding_rect();
+                            shape
+                                .clip_rect
+                                .contains_rect(bounds)
+                                .then_some(bounds.center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing visible {label} at {size:?}"))
+            };
+            let click = |app: &mut App, at: Pos2| {
+                for pressed in [true, false] {
+                    render(
+                        app,
+                        vec![
+                            egui::Event::PointerMoved(at),
+                            egui::Event::PointerButton {
+                                pos: at,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+            };
+            for _ in 0..3 {
+                render(&mut app, vec![]);
+            }
+            let output = render(&mut app, vec![]);
+            click(&mut app, find(&output, i18n::tr("Clef changes")));
+            let output = render(&mut app, vec![]);
+            click(&mut app, find(&output, i18n::tr("Add clef change")));
+            assert_eq!(app.page.score.staves[0].header.clef_changes.len(), 1);
+            let added = serde_json::to_value(&app.page.score).unwrap();
+            app.undo();
+            assert_eq!(before, serde_json::to_value(&app.page.score).unwrap());
+            app.redo();
+            assert_eq!(added, serde_json::to_value(&app.page.score).unwrap());
+            let output = render(&mut app, vec![]);
+            click(&mut app, find(&output, i18n::tr("Delete")));
+            assert!(app.page.score.staves[0].header.clef_changes.is_empty());
+            app.undo();
+            assert_eq!(added, serde_json::to_value(&app.page.score).unwrap());
         }
     }
 

@@ -1,5 +1,74 @@
 use crate::model::{NoteAnchor, Score, Span, SpanKind};
 
+/// Immutable reading-order index for one export/inspection. Avoid rebuilding
+/// part membership and sorting the same rows for every pair of overlapping bows.
+pub(crate) struct BowOrder {
+    groups: Vec<usize>,
+    ranks: Vec<usize>,
+    systems: Vec<Option<usize>>,
+}
+
+impl BowOrder {
+    pub(crate) fn new(score: &Score) -> Self {
+        let mut assignments = vec![None; score.staves.len()];
+        for assignment in &score.staff_assignments {
+            if let Some(slot) = assignments.get_mut(assignment.staff) {
+                *slot = Some(assignment);
+            }
+        }
+        let mut parts = std::collections::BTreeMap::<_, Vec<usize>>::new();
+        for (staff, assignment) in assignments.iter().enumerate() {
+            let key = assignment.map_or_else(
+                || {
+                    if score.staff_assignments.is_empty() {
+                        (1, 0)
+                    } else {
+                        (2, staff)
+                    }
+                },
+                |a| (0, a.part),
+            );
+            parts.entry(key).or_default().push(staff);
+        }
+        let mut result = Self {
+            groups: vec![0; score.staves.len()],
+            ranks: vec![0; score.staves.len()],
+            systems: assignments.iter().map(|a| a.map(|a| a.system)).collect(),
+        };
+        for (group, rows) in parts.values_mut().enumerate() {
+            rows.sort_by(|&a, &b| {
+                result.systems[a]
+                    .unwrap_or(0)
+                    .cmp(&result.systems[b].unwrap_or(0))
+                    .then(score.staves[a].lines[0].total_cmp(&score.staves[b].lines[0]))
+            });
+            for (rank, &staff) in rows.iter().enumerate() {
+                result.groups[staff] = group;
+                result.ranks[staff] = rank;
+            }
+        }
+        result
+    }
+
+    pub(crate) fn position(&self, part_staff: usize, staff: usize) -> Option<usize> {
+        (self.groups[part_staff] == self.groups[staff]).then_some(self.ranks[staff])
+    }
+
+    pub(crate) fn note_order(&self, score: &Score, first: usize, last: usize) -> bool {
+        let (Some(a), Some(b)) = (score.notes.get(first), score.notes.get(last)) else {
+            return false;
+        };
+        if a.staff == b.staff {
+            return a.x < b.x;
+        }
+        if self.systems[a.staff].is_some() && self.systems[a.staff] == self.systems[b.staff] {
+            return false;
+        }
+        self.position(a.staff, b.staff)
+            .is_some_and(|rank| self.ranks[a.staff] < rank)
+    }
+}
+
 impl Span {
     pub fn is_bow(&self) -> bool {
         matches!(self.kind, SpanKind::Slur | SpanKind::Tie)
@@ -73,6 +142,11 @@ impl Score {
         }
         let a = &self.notes[first];
         let b = &self.notes[last];
+        if (self.staves[a.staff].clef_at(a.x) == crate::model::Clef::Percussion)
+            != (self.staves[b.staff].clef_at(b.x) == crate::model::Clef::Percussion)
+        {
+            return false;
+        }
         a.accidental == b.accidental
             || (!b.accidental_explicit
                 && (a.staff != b.staff
@@ -499,6 +573,74 @@ impl Score {
             (Some(a), Some(b)) => self.bow_note_order(a.note, b.note),
             (_, Some(b)) => self.notes[b.note].staff == span.staff,
             _ => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    use crate::model::{Staff, StaffAssignment, StaffHeader};
+
+    #[test]
+    fn indexed_bow_order_matches_row_search_for_assigned_unassigned_and_simultaneous_staves() {
+        let mut score = Score::default();
+        for top in [100.0, 100.0, 300.0, 300.0, 500.0, 500.0] {
+            score.staves.push(Staff {
+                lines: [top, top + 10.0, top + 20.0, top + 30.0, top + 40.0],
+                left: 20.0,
+                right: 400.0,
+                header: StaffHeader::default(),
+            });
+        }
+        score.add_note(40.0, 140.0);
+        let template = score.notes.pop().unwrap();
+        for staff in 0..6 {
+            for x in [40.0, 80.0] {
+                let mut note = template.clone();
+                note.staff = staff;
+                note.x = x;
+                score.notes.push(note);
+            }
+        }
+        let assignment = |staff, part, system| StaffAssignment {
+            staff,
+            part,
+            system,
+            name: String::new(),
+        };
+        for assignments in [
+            vec![],
+            vec![
+                assignment(0, 0, 1),
+                assignment(1, 0, 1),
+                assignment(2, 0, 0),
+                assignment(3, 1, 0),
+            ],
+            (0..6)
+                .map(|staff| assignment(staff, staff % 2, staff / 2))
+                .collect(),
+        ] {
+            score.staff_assignments = assignments;
+            let order = BowOrder::new(&score);
+            for first in 0..6 {
+                let rows = score.bow_staves(first);
+                for last in 0..6 {
+                    assert_eq!(
+                        order.position(first, last),
+                        rows.iter().position(|&staff| staff == last)
+                    );
+                }
+            }
+            for first in 0..=score.notes.len() {
+                for last in 0..=score.notes.len() {
+                    assert_eq!(
+                        order.note_order(&score, first, last),
+                        score.bow_note_order(first, last),
+                        "{first} -> {last}"
+                    );
+                }
+            }
         }
     }
 }

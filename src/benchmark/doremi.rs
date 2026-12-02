@@ -237,6 +237,7 @@ pub fn predict(score: &Score) -> Vec<Object> {
                 match staff.header.clef {
                     Clef::Treble | Clef::Treble8vb => "clef.treble",
                     Clef::Bass => "clef.bass",
+                    Clef::Percussion => "clef.percussion",
                     Clef::Unknown => "clef.unknown",
                 },
             );

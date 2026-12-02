@@ -700,7 +700,7 @@ impl Score {
                     target.time_signature =
                         previous.time_signature_before(prior.staff, f32::INFINITY);
                 }
-                if target.key_signature.is_none() {
+                if target.key_signature.is_none() && target.clef != Clef::Percussion {
                     target.key_signature = previous
                         .key_changes
                         .iter()
@@ -710,7 +710,7 @@ impl Score {
                         .or(source.key_signature);
                 }
                 if target.clef == Clef::Unknown {
-                    target.clef = source.clef;
+                    target.clef = previous.staves[prior.staff].clef_at(f32::INFINITY);
                 }
                 self.set_staff_header(assignment.staff, target);
             }

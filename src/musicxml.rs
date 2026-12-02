@@ -110,8 +110,28 @@ enum Item {
     Rest(usize),
     Key(usize),
     Time(usize),
+    Clef(usize),
     Dynamic(usize),
     RepeatMark(usize),
+}
+
+fn write_clef(xml: &mut Xml, clef: Clef) {
+    xml.start("clef", &[]);
+    xml.text(
+        "sign",
+        match clef {
+            Clef::Bass => "F",
+            Clef::Percussion => "percussion",
+            _ => "G",
+        },
+    );
+    if clef != Clef::Percussion {
+        xml.text("line", if clef == Clef::Bass { 4 } else { 2 });
+    }
+    if clef == Clef::Treble8vb {
+        xml.text("clef-octave-change", -1);
+    }
+    xml.end("clef");
 }
 
 #[derive(Clone)]
@@ -129,7 +149,11 @@ struct WedgeEndpoint {
     mark: Mark,
 }
 
-fn span_marks(score: &Score, warnings: &mut Warnings) -> Vec<Vec<Mark>> {
+fn span_marks(
+    score: &Score,
+    warnings: &mut Warnings,
+    order: &crate::bow::BowOrder,
+) -> Vec<Vec<Mark>> {
     let mut marks: Vec<Vec<Mark>> = (0..score.notes.len()).map(|_| vec![]).collect();
     let mut occupied: Vec<(usize, usize, u8)> = vec![];
     for (span_index, span) in score
@@ -167,7 +191,7 @@ fn span_marks(score: &Score, warnings: &mut Warnings) -> Vec<Vec<Mark>> {
                     .or_else(|| anchor(resolved.end)),
             );
         let Some((start, end)) =
-            endpoints.filter(|(start, end)| score.bow_note_order(*start, *end))
+            endpoints.filter(|(start, end)| order.note_order(score, *start, *end))
         else {
             warnings.report(Issue::warning(
                 span.staff,
@@ -193,11 +217,11 @@ fn span_marks(score: &Score, warnings: &mut Warnings) -> Vec<Vec<Mark>> {
         let Some(number) = (1..=16).find(|number| {
             !occupied.iter().any(|&(left, right, used)| {
                 used == *number
-                    && score
-                        .bow_staves(first.staff)
-                        .contains(&score.notes[left].staff)
-                    && !score.bow_note_order(right, start)
-                    && !score.bow_note_order(end, left)
+                    && order
+                        .position(first.staff, score.notes[left].staff)
+                        .is_some()
+                    && !order.note_order(score, right, start)
+                    && !order.note_order(score, end, left)
             })
         }) else {
             warnings.report(Issue::warning(
@@ -221,7 +245,11 @@ fn span_marks(score: &Score, warnings: &mut Warnings) -> Vec<Vec<Mark>> {
 }
 
 // Allocate one number per musical wedge, including both ends across systems.
-fn wedge_marks(score: &Score, warnings: &mut Warnings) -> Vec<Vec<WedgeEndpoint>> {
+fn wedge_marks(
+    score: &Score,
+    warnings: &mut Warnings,
+    order: &crate::bow::BowOrder,
+) -> Vec<Vec<WedgeEndpoint>> {
     let mut marks: Vec<Vec<WedgeEndpoint>> = (0..score.staves.len()).map(|_| vec![]).collect();
     let mut occupied: Vec<(usize, f32, usize, f32, u8)> = vec![];
     for (span_index, original) in score.spans.iter().enumerate().filter(|(_, s)| !s.is_bow()) {
@@ -253,8 +281,7 @@ fn wedge_marks(score: &Score, warnings: &mut Warnings) -> Vec<Vec<WedgeEndpoint>
             ));
             continue;
         }
-        let rows = score.bow_staves(span.staff);
-        let position = |staff, x| rows.iter().position(|&s| s == staff).map(|row| (row, x));
+        let position = |staff, x| order.position(span.staff, staff).map(|row| (row, x));
         let start = position(span.staff, start_x).unwrap();
         let end = position(end_staff, end_x).unwrap();
         let Some(number) = (1..=16).find(|number| {
@@ -469,6 +496,7 @@ fn write_note(
     lyrics: &[&crate::model::Lyric],
     polyphonic: bool,
     beams: &[&str],
+    percussion: bool,
 ) {
     xml.start("note", &[]);
     if note.grace {
@@ -477,14 +505,23 @@ fn write_note(
     if chord {
         xml.empty("chord", &[]);
     }
-    xml.start("pitch", &[]);
+    xml.start(if percussion { "unpitched" } else { "pitch" }, &[]);
     xml.text(
-        "step",
+        if percussion { "display-step" } else { "step" },
         ["C", "D", "E", "F", "G", "A", "B"][note.pitch.rem_euclid(7) as usize],
     );
-    xml.text("alter", note.accidental);
-    xml.text("octave", note.pitch.div_euclid(7));
-    xml.end("pitch");
+    if !percussion {
+        xml.text("alter", note.accidental);
+    }
+    xml.text(
+        if percussion {
+            "display-octave"
+        } else {
+            "octave"
+        },
+        note.pitch.div_euclid(7),
+    );
+    xml.end(if percussion { "unpitched" } else { "pitch" });
     if !note.grace {
         xml.text("duration", note_duration(note, divisions));
     }
@@ -503,7 +540,7 @@ fn write_note(
     for _dot in 0..note.dots {
         xml.empty("dot", &[]);
     }
-    if note.accidental_explicit {
+    if note.accidental_explicit && !percussion {
         xml.text(
             "accidental",
             match note.accidental {
@@ -948,9 +985,16 @@ fn export_ordered(
     }
     xml.end("part-list");
     let mut warnings = Warnings::default();
-    let marks = span_marks(score, &mut warnings);
-    let wedge_marks = wedge_marks(score, &mut warnings);
+    let order = crate::bow::BowOrder::new(score);
+    let marks = span_marks(score, &mut warnings, &order);
+    let wedge_marks = wedge_marks(score, &mut warnings, &order);
     let unchecked = score.notes.iter().filter(|note| !note.confirmed).count()
+        + score
+            .staves
+            .iter()
+            .flat_map(|staff| &staff.header.clef_changes)
+            .filter(|change| !change.confirmed)
+            .count()
         + score.rests.iter().filter(|rest| !rest.confirmed).count()
         + score.barlines.iter().filter(|bar| !bar.confirmed).count()
         + score
@@ -994,6 +1038,11 @@ fn export_ordered(
         for &staff_index in staff_order {
             new_page |= page_starts.contains(&staff_index);
             let staff = &score.staves[staff_index];
+            let initial_clef = if staff.header.clef == Clef::Unknown {
+                clef.unwrap_or(Clef::Treble)
+            } else {
+                staff.header.clef
+            };
             let mut beams = std::collections::HashMap::new();
             for group in crate::beams::groups(score, staff_index) {
                 for (chord, heads) in group.chords.iter().enumerate() {
@@ -1011,6 +1060,14 @@ fn export_ordered(
                 .enumerate()
                 .filter(|(_, note)| note.staff == staff_index)
                 .map(|(index, note)| (note.x, Item::Note(index)))
+                .chain(
+                    staff
+                        .header
+                        .clef_changes
+                        .iter()
+                        .enumerate()
+                        .map(|(index, change)| (change.x, Item::Clef(index))),
+                )
                 .chain(
                     score
                         .rests
@@ -1105,7 +1162,8 @@ fn export_ordered(
                 )
                 .collect();
             let priority = |item| match item {
-                Item::Key(_) | Item::Time(_) => 0,
+                Item::Clef(_) => 0,
+                Item::Key(_) | Item::Time(_) => 1,
                 Item::Dynamic(_) | Item::RepeatMark(_) => 1,
                 _ => 2,
             };
@@ -1126,7 +1184,10 @@ fn export_ordered(
                 crate::i18n::tr("Set the initial time signature under Staff information; check note values and time changes."),
             ));
             }
-            if first && staff.header.key_signature.is_none() {
+            if first
+                && staff.header.key_signature.is_none()
+                && staff.header.clef != Clef::Percussion
+            {
                 warnings.report(Issue::warning(staff_index, None, Some(staff.left),
                 crate::i18n::tr("No initial key signature recognized; stored pitches are exported unchanged."),
                 crate::i18n::tr("Set the key signature under Staff information, explicitly including C major / A minor.")));
@@ -1318,16 +1379,7 @@ fn export_ordered(
                                 known => known,
                             };
                             if clef != Some(current_clef) {
-                                xml.start("clef", &[]);
-                                xml.text(
-                                    "sign",
-                                    if current_clef == Clef::Bass { "F" } else { "G" },
-                                );
-                                xml.text("line", if current_clef == Clef::Bass { 4 } else { 2 });
-                                if current_clef == Clef::Treble8vb {
-                                    xml.text("clef-octave-change", -1);
-                                }
-                                xml.end("clef");
+                                write_clef(&mut xml, current_clef);
                                 clef = Some(current_clef);
                             }
                         }
@@ -1373,7 +1425,7 @@ fn export_ordered(
                             .filter(|(_, item)| match *item {
                                 Item::Note(i) => score.notes[i].voice == voice,
                                 Item::Rest(i) => score.rests[i].voice == voice,
-                                Item::Time(_) => true,
+                                Item::Time(_) | Item::Clef(_) => true,
                                 _ => voice_index == 0,
                             })
                             .collect();
@@ -1430,6 +1482,16 @@ fn export_ordered(
                                         xml.end("dynamics");
                                         xml.end("direction-type");
                                         xml.end("direction");
+                                    }
+                                }
+                                Item::Clef(index) => {
+                                    previous_note = None;
+                                    let changed = staff.header.clef_changes[index].clef;
+                                    clef = Some(changed);
+                                    if repetition == 0 && voice_index == 0 {
+                                        xml.start("attributes", &[]);
+                                        write_clef(&mut xml, changed);
+                                        xml.end("attributes");
                                     }
                                 }
                                 Item::Time(index) => {
@@ -1492,6 +1554,10 @@ fn export_ordered(
                                                 .iter()
                                                 .any(|r| r.staff == staff_index && r.voice > 1),
                                         beams.get(&index).map_or(&[], Vec::as_slice),
+                                        match staff.clef_at(note.x) {
+                                            Clef::Unknown => initial_clef,
+                                            known => known,
+                                        } == Clef::Percussion,
                                     );
                                     if !chord {
                                         elapsed += note_duration(note, divisions);
@@ -2329,6 +2395,104 @@ mod tests {
         );
         assert_eq!(result.xml.matches("<note>").count(), 4);
         assert_eq!(before, serde_json::to_string(&score).unwrap());
+    }
+
+    #[test]
+    fn percussion_clef_roundtrips_and_exports_unpitched_positions_without_accidentals() {
+        let mut score = score();
+        for staff in &mut score.staves {
+            staff.header.clef = Clef::Percussion;
+            staff.header.key_signature = None;
+        }
+        let stored = serde_json::to_vec(&score).unwrap();
+        let restored: Score = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(restored.staves[0].header.clef, Clef::Percussion);
+        assert_eq!(Clef::Percussion.bottom_pitch(), Clef::Treble.bottom_pitch());
+        let result = export(&restored, "Percussion").unwrap();
+        assert_xml(&result.xml);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert!(result.xml.contains("<clef><sign>percussion</sign></clef>"));
+        assert_eq!(
+            result.xml.matches("<unpitched>").count(),
+            restored.notes.len()
+        );
+        assert!(!result.xml.contains("<pitch>"));
+        assert!(!result.xml.contains("<alter>"));
+        assert!(!result.xml.contains("<accidental>"));
+        assert!(
+            result
+                .xml
+                .contains("<display-step>E</display-step><display-octave>4</display-octave>")
+        );
+        assert_eq!(serde_json::to_vec(&score).unwrap(), stored);
+    }
+
+    #[test]
+    fn inline_clef_changes_export_mixed_percussion_and_pitches_in_both_voices() {
+        use crate::model::ClefChange;
+        let mut score = score();
+        let mut header = score.staves[0].header.clone();
+        header.clef = Clef::Percussion;
+        header.key_signature = None;
+        header.clef_changes = vec![
+            ClefChange {
+                x: 80.0,
+                clef: Clef::Treble,
+                bounds: None,
+                confirmed: true,
+            },
+            ClefChange {
+                x: 180.0,
+                clef: Clef::Percussion,
+                bounds: None,
+                confirmed: true,
+            },
+        ];
+        score.set_staff_header(0, header);
+        score.key_changes.push(KeyChange {
+            staff: 0,
+            x: 90.0,
+            key_signature: KeySignature { fifths: -4 },
+            bounds: vec![],
+            confirmed: true,
+        });
+        score.recompute_accidentals();
+        let secondary: Vec<_> = score
+            .notes
+            .iter()
+            .cloned()
+            .map(|mut n| {
+                n.voice = 2;
+                n
+            })
+            .collect();
+        score.notes.extend(secondary);
+        let before = serde_json::to_value(&score).unwrap();
+        let result = export(&score, "Percussion / Xylophone").unwrap();
+        assert_xml(&result.xml);
+        assert_eq!(result.xml.matches("<unpitched>").count(), 4);
+        assert_eq!(result.xml.matches("<pitch>").count(), 4);
+        assert_eq!(result.xml.matches("<sign>percussion</sign>").count(), 2);
+        assert_eq!(result.xml.matches("<sign>G</sign>").count(), 1);
+        assert_eq!(result.xml.matches("<fifths>-4</fifths>").count(), 1);
+        assert!(result.xml.contains("<backup>"));
+        for voice in [1, 2] {
+            let notes: Vec<_> = result
+                .xml
+                .split("<note>")
+                .skip(1)
+                .map(|s| s.split("</note>").next().unwrap())
+                .filter(|s| s.contains(&format!("<voice>{voice}</voice>")))
+                .collect();
+            assert_eq!(notes.len(), 4);
+            for (index, note) in notes.iter().enumerate() {
+                assert_eq!(note.contains("<unpitched>"), index == 0 || index == 3);
+                if index == 1 || index == 2 {
+                    assert!(note.contains("<alter>-1</alter>"));
+                }
+            }
+        }
+        assert_eq!(before, serde_json::to_value(&score).unwrap());
     }
 
     #[test]

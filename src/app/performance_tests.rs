@@ -51,6 +51,65 @@ fn performance_large_score_frames() {
     eprintln!("40 staves, 100 UI frames: {:?}", start.elapsed());
 }
 
+#[test]
+#[ignore = "manual document/status timing; optional LIBREOMR_PERF_SCORE is a score JSON snapshot"]
+fn performance_large_document_checks_and_status_frames() {
+    let mut fixture = large_score_app();
+    let score = std::env::var_os("LIBREOMR_PERF_SCORE").map_or_else(
+        || fixture.page.score.clone(),
+        |path| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap(),
+    );
+    for count in [1, 8, 22, 44] {
+        fixture.apply_loaded(
+            Loaded {
+                pages: (0..count)
+                    .map(|index| LoadedPage {
+                        image: GrayImage::from_pixel(120, 160, image::Luma([255])),
+                        score: score.clone(),
+                        name: index.to_string(),
+                    })
+                    .collect(),
+                path: None,
+            },
+            JobMode::ReplaceDocument,
+        );
+        let started = std::time::Instant::now();
+        fixture.refresh_problems();
+        let checks = started.elapsed();
+        let context = egui::Context::default();
+        App::configure_style(&context);
+        for show in [false, true] {
+            fixture.problems.show = show;
+            let mut frame = || {
+                context.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(1280.0, 820.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        fixture.problem_status(ctx);
+                        fixture.problem_panel(ctx);
+                    },
+                )
+            };
+            for _ in 0..5 {
+                let _ = frame();
+            }
+            let started = std::time::Instant::now();
+            for _ in 0..100 {
+                let _ = frame();
+            }
+            eprintln!(
+                "{count} pages; checks {checks:?}; problem list {show}; 100 status frames {:?}",
+                started.elapsed()
+            );
+        }
+    }
+}
+
 fn render_preview(app: &mut App, context: &egui::Context) {
     let _ = context.run(
         egui::RawInput {

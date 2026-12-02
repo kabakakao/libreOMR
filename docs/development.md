@@ -141,14 +141,45 @@ notes use flags instead of reconstructed beam groups. Automatic voice assignment
 rhythmic completeness and engraving/line-breaking logic remain incomplete.
 
 Staff detection expects lines spanning at least about 45% of image width.
-Clef recognition is limited to staff starts and can fail with unfamiliar fonts
-or damaged symbols. Weak/ambiguous matches remain unknown, though false
+Clef recognition supports staff starts and conservative inline proposals near
+barlines; it can fail with unfamiliar fonts or damaged symbols. Weak/ambiguous
+matches remain unknown, though false
 classifications are still possible. Preview and MusicXML carry the time signature
 forward until another printed or manually inserted signature. Staves form one
 continuous part when unassigned; bracketed systems can carry separate parts
 across pages. Independent voices sharing a staff are not reconstructed.
 An empty key signature is confirmed only when a clear
 gap is observed between recognized clef and meter; otherwise it stays unknown.
+
+Five-line percussion staves support the two standard percussion clef shapes
+(SMuFL E069/E06A). Matching checks their detached vertical ends to avoid confusing
+them with double barlines. Percussion uses treble-relative display coordinates
+and exports MusicXML `unpitched` notes. Instrument/MIDI assignments, crossheads
+and single-line staves remain unsupported.
+
+`StaffHeader.clef_changes` stores staff-local positions, clefs, source bounds and
+review state, defaulting to empty for older projects. Ink components propose
+compact inline searches near barlines. Clef shape and its staff anchor must
+agree; following key signatures become position-local key changes. Preview,
+note insertion, dragging, pitch correction, object previews and MusicXML use the
+clef at each note's position. MusicXML switches between `unpitched` and `pitch`
+within a row and carries courtesy clefs into subsequent rows. The last clef also
+supplies unknown opening clefs when inheriting part headers across pages. Ties
+cannot bridge pitched and unpitched notes. The staff inspector's **Clef changes**
+section supports manual additions, position/clef edits, review and deletion with
+undo/redo; this also handles changes outside the automatic search regions.
+
+A recognized clef with a missing key triggers a key-only retry aligned to the
+local staff lines. This preserves the staff geometry, clef, meter and matching
+thresholds. Synthetic regressions cover sharp and flat signatures with shifted
+line estimates. The optional original-score check uses
+`LIBREOMR_IMAGASY_TEST_PDF` and
+`cargo test --profile ci --locked external_imagasy_first_page -- --ignored`;
+it checks all 23 initial keys, three percussion clefs and the inline treble clef
+with four flats in Percussion 1 on page 1. Synthetic tests cover inline
+treble/bass/percussion shapes, scaled scans and rejection of notes/double bars.
+Export tests cover mixed pitched/unpitched passages in parallel voices. No
+private score images are included in the repository.
 
 Rest recognition targets upright, largely isolated standard shapes. Short rests
 are also searched up to two staff spacings lower and at several print sizes.

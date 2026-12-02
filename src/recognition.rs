@@ -1,6 +1,12 @@
 use image::{GrayImage, Luma};
 use imageproc::contrast::{ThresholdType, threshold};
 use std::collections::HashMap;
+use std::time::{Duration as Elapsed, Instant};
+
+pub(crate) mod parallel;
+
+const NOTATION_STEPS: usize = 13;
+const NOTATION_AND_LYRICS_STEPS: usize = NOTATION_STEPS + 2;
 
 use crate::model::{
     Articulation, Barline, BarlineKind, BeamState, Clef, Duration, Note, Rest, Score, Staff,
@@ -120,6 +126,16 @@ pub struct RecognitionOptions {
     pub lyrics: bool,
 }
 
+/// Elapsed work inside a single staff's initial recognition pass. Parallel
+/// durations overlap; their sum is not the page's wall-clock recognition time.
+#[derive(Clone, Copy, Debug)]
+pub struct RecognitionTiming {
+    pub operation: &'static str,
+    /// One-based staff number in source order.
+    pub staff: usize,
+    pub elapsed: Elapsed,
+}
+
 /// Explicitly opt in to text OCR and lyric proposals.
 pub fn recognize_with_text(
     image: &GrayImage,
@@ -133,22 +149,41 @@ pub fn recognize_with_options(
     image: &GrayImage,
     text: Vec<crate::model::TextGlyph>,
     options: RecognitionOptions,
+    progress: impl FnMut(RecognitionProgress),
+) -> Result<Score, String> {
+    recognize_with_timing(image, text, options, 2, progress, |_| {})
+}
+
+/// Profile recognition with one or two staff workers. Callbacks always run on
+/// the calling thread, and the score retains source order regardless of which
+/// staff finishes first. Counts above two are capped; zero selects the default.
+pub fn recognize_with_timing(
+    image: &GrayImage,
+    text: Vec<crate::model::TextGlyph>,
+    options: RecognitionOptions,
+    staff_workers: usize,
     mut progress: impl FnMut(RecognitionProgress),
+    timing: impl FnMut(RecognitionTiming),
 ) -> Result<Score, String> {
     if !options.lyrics {
-        let mut score = recognize_with_progress(image, progress);
+        let mut score = recognize_core(image, staff_workers, progress, timing);
         crate::score_structure::set_source_text(&mut score, text);
         return Ok(score);
     }
-    let mut score = recognize_with_progress(image, |mut step| {
-        step.total_steps = 14;
-        progress(step);
-    });
+    let mut score = recognize_core(
+        image,
+        staff_workers,
+        |mut step| {
+            step.total_steps = NOTATION_AND_LYRICS_STEPS;
+            progress(step);
+        },
+        timing,
+    );
     let text = if text.is_empty() {
         progress(RecognitionProgress {
             stage: "Recognize scanned text",
-            completed_steps: 12,
-            total_steps: 14,
+            completed_steps: NOTATION_STEPS,
+            total_steps: NOTATION_AND_LYRICS_STEPS,
             staff: None,
         });
         crate::text_recognition::recognize(image, &score.staves)?
@@ -157,15 +192,15 @@ pub fn recognize_with_options(
     };
     progress(RecognitionProgress {
         stage: "Assign lyrics to notes",
-        completed_steps: 13,
-        total_steps: 14,
+        completed_steps: NOTATION_STEPS + 1,
+        total_steps: NOTATION_AND_LYRICS_STEPS,
         staff: None,
     });
     crate::score_structure::attach_text(&mut score, text);
     progress(RecognitionProgress {
         stage: "Recognition complete",
-        completed_steps: 14,
-        total_steps: 14,
+        completed_steps: NOTATION_AND_LYRICS_STEPS,
+        total_steps: NOTATION_AND_LYRICS_STEPS,
         staff: None,
     });
     Ok(score)
@@ -218,13 +253,22 @@ pub fn recognize_lyrics(
 /// Recognize a page, reporting progress synchronously before each pipeline stage.
 pub fn recognize_with_progress(
     image: &GrayImage,
+    on_progress: impl FnMut(RecognitionProgress),
+) -> Score {
+    recognize_core(image, 2, on_progress, |_| {})
+}
+
+fn recognize_core(
+    image: &GrayImage,
+    staff_workers: usize,
     mut on_progress: impl FnMut(RecognitionProgress),
+    mut on_timing: impl FnMut(RecognitionTiming),
 ) -> Score {
     let mut report = |completed_steps, stage, staff| {
         on_progress(RecognitionProgress {
             stage,
             completed_steps,
-            total_steps: 12,
+            total_steps: NOTATION_STEPS,
             staff,
         });
     };
@@ -235,84 +279,170 @@ pub fn recognize_with_progress(
     let staff_count = staves.len();
     let mut notes = Vec::new();
     let mut rests = Vec::new();
-    report(2, "Detect clefs, notes and rests", None);
-    for (staff_index, staff) in staves.iter_mut().enumerate() {
-        report(
-            2,
-            "Detect clefs, notes and rests",
-            Some((staff_index + 1, staff_count)),
-        );
-        staff.header = crate::symbols::recognize_header(&binary, staff);
+    // Later passes only add exclusion bounds to the header. Staff geometry and
+    // pixels stay the same, so the expensive raw head search is reusable.
+    let mut head_candidates = Vec::with_capacity(staff_count);
+    let mut rest_candidates = Vec::with_capacity(staff_count);
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let workers = if staff_workers == 0 { 2 } else { staff_workers }.min(available);
+    report(2, "Detect staff headers", None);
+    let mut completed = 0;
+    let headers = parallel::ordered_map(
+        staff_count,
+        workers,
+        |index| {
+            let started = Instant::now();
+            let header = crate::symbols::recognize_header(&binary, &staves[index]);
+            (
+                header,
+                RecognitionTiming {
+                    operation: "Detect opening header",
+                    staff: index + 1,
+                    elapsed: started.elapsed(),
+                },
+            )
+        },
+        |_, (_, timing)| {
+            on_timing(*timing);
+            completed += 1;
+            if completed < staff_count {
+                report(
+                    2,
+                    "Detect staff headers",
+                    Some((completed + 1, staff_count)),
+                );
+            }
+        },
+    );
+    // Cross-staff inference needs every independently recognized header. Assign
+    // them in staff order only after all header workers have finished.
+    for (staff, (header, _)) in staves.iter_mut().zip(headers) {
+        staff.header = header;
     }
     crate::score_structure::complete_system_headers(&binary, &mut staves);
-    for (staff_index, staff) in staves.iter().enumerate() {
-        report(
-            2,
-            "Detect clefs, notes and rests",
-            Some((staff_index + 1, staff_count)),
-        );
-        let staff_rests = crate::symbols::recognize_rests(&binary, staff, staff_index);
-        notes.extend(detect_notes(&binary, staff, staff_index, &staff_rests));
-        rests.extend(staff_rests);
+    // Ledger-note searches extend into neighboring rows. Their clefs and keys
+    // occupy the same image coordinates, irrespective of the owning staff.
+    let header_bounds: Vec<_> = staves
+        .iter()
+        .flat_map(|staff| staff.header.symbol_bounds().cloned())
+        .collect();
+    let initial_staves: Vec<_> = staves
+        .iter()
+        .map(|staff| with_symbol_exclusions(staff, &header_bounds))
+        .collect();
+    let mut completed = 0;
+    // Headers and notes are separate passes over all staves. Give each its
+    // own step so starting the second pass never resets the page's fraction.
+    report(3, "Detect notes and rests", None);
+    if staff_count > 0 {
+        report(3, "Detect notes and rests", Some((1, staff_count)));
     }
-    report(3, "Detect barlines", None);
-    let mut barlines: Vec<_> = staves
+    let results = parallel::ordered_map(
+        staff_count,
+        workers,
+        |index| recognize_initial_staff(&binary, &initial_staves[index], index),
+        |_, result| {
+            for &timing in &result.timings {
+                on_timing(timing);
+            }
+            completed += 1;
+            if completed < staff_count {
+                report(
+                    3,
+                    "Detect notes and rests",
+                    Some((completed + 1, staff_count)),
+                );
+            }
+        },
+    );
+    for result in results {
+        notes.extend(result.notes);
+        rests.extend(result.rests);
+        head_candidates.push(result.heads);
+        rest_candidates.push(result.rest_candidates);
+    }
+    report(4, "Detect barlines", None);
+    let mut barlines: Vec<_> = initial_staves
         .iter()
         .enumerate()
         .flat_map(|(index, staff)| {
-            report(3, "Detect barlines", Some((index + 1, staff_count)));
+            report(4, "Detect barlines", Some((index + 1, staff_count)));
             detect_barlines(&binary, staff, index, &notes)
         })
         .collect();
-    report(4, "Detect key changes", None);
-    let key_changes: Vec<_> = staves
+    report(5, "Detect key changes", None);
+    let mut clef_keys = Vec::new();
+    for (index, staff) in staves.iter_mut().enumerate() {
+        let anchors = detect_barlines(&binary, &initial_staves[index], index, &[]);
+        let (changes, keys) =
+            crate::symbols::recognize_clef_changes(&binary, staff, index, &anchors);
+        staff.header.clef_changes = changes;
+        clef_keys.extend(keys);
+    }
+    let mut key_changes: Vec<_> = staves
         .iter()
         .enumerate()
         .flat_map(|(index, staff)| {
-            report(4, "Detect key changes", Some((index + 1, staff_count)));
-            crate::symbols::recognize_key_changes(&binary, staff, index, &barlines)
+            report(5, "Detect key changes", Some((index + 1, staff_count)));
+            crate::symbols::recognize_key_changes(&binary, staff, index, &barlines, &clef_keys)
         })
         .collect();
-    report(5, "Detect time changes", None);
+    key_changes.extend(clef_keys);
+    key_changes.sort_by(|a, b| a.staff.cmp(&b.staff).then(a.x.total_cmp(&b.x)));
+    report(6, "Detect time changes", None);
     let time_changes: Vec<_> = staves
         .iter()
         .enumerate()
         .flat_map(|(index, staff)| {
-            report(5, "Detect time changes", Some((index + 1, staff_count)));
+            report(6, "Detect time changes", Some((index + 1, staff_count)));
             // Meter digits can initially look like noteheads and hide the
             // adjacent boundary. Find meter anchors before that exclusion.
             let anchors = detect_barlines(&binary, staff, index, &[]);
             crate::symbols::recognize_time_changes(&binary, staff, index, &anchors)
         })
         .collect();
-    report(6, "Check notes near key and time changes", None);
+    report(7, "Check notes near key and time changes", None);
+    let change_bounds: Vec<_> = key_changes
+        .iter()
+        .flat_map(|change| change.bounds.iter().cloned())
+        .chain(
+            time_changes
+                .iter()
+                .flat_map(|change| change.bounds.iter().cloned()),
+        )
+        .chain(staves.iter().flat_map(|staff| {
+            staff
+                .header
+                .clef_changes
+                .iter()
+                .filter_map(|change| change.bounds.clone())
+        }))
+        .collect();
+    let mut symbol_bounds = header_bounds;
+    symbol_bounds.extend(change_bounds.iter().cloned());
     for (index, staff) in staves.iter().enumerate() {
         report(
-            6,
+            7,
             "Check notes near key and time changes",
             Some((index + 1, staff_count)),
         );
-        let bounds: Vec<_> = key_changes
-            .iter()
-            .filter(|change| change.staff == index)
-            .flat_map(|change| change.bounds.iter().cloned())
-            .chain(
-                time_changes
-                    .iter()
-                    .filter(|change| change.staff == index)
-                    .flat_map(|change| change.bounds.iter().cloned()),
-            )
-            .collect();
-        if bounds.is_empty() {
+        if staff.header.clef_changes.is_empty()
+            && !symbols_need_recheck(staff, &head_candidates[index], &rests, &change_bounds)
+        {
             continue;
         }
-        let mut local = staff.clone();
-        local.header.key_bounds.extend(bounds);
-        let local_rests = crate::symbols::recognize_rests(&binary, &local, index);
+        let local = with_symbol_exclusions(staff, &symbol_bounds);
+        let local_rests = rest_candidates[index].recognize(&local, index);
         rests.retain(|rest| rest.staff != index);
         rests.extend(local_rests.iter().cloned());
         notes.retain(|note| note.staff != index);
-        notes.extend(detect_notes(&binary, &local, index, &local_rests));
+        notes.extend(detect_notes(
+            &binary,
+            &local,
+            index,
+            &local_rests,
+            &head_candidates[index],
+        ));
         barlines.retain(|bar| bar.staff != index);
         barlines.extend(detect_barlines(&binary, &local, index, &notes));
     }
@@ -325,55 +455,48 @@ pub fn recognize_with_progress(
         time_changes,
         ..Score::default()
     };
-    report(7, "Detect repeat marks and endings", None);
+    report(8, "Detect repeat marks and endings", None);
     score.repeat_marks = crate::symbols::recognize_repeat_marks(&binary, &score);
-    report(8, "Detect dynamic markings", None);
+    report(9, "Detect dynamic markings", None);
     score.dynamics = crate::symbols::recognize_dynamics(&binary, &score);
     // Navigation signs, ending labels and dynamic loops must not become noteheads.
-    report(9, "Match notes and rests with symbols", None);
+    report(10, "Match notes and rests with symbols", None);
+    let additional_bounds: Vec<_> = score
+        .dynamics
+        .iter()
+        .filter_map(|dynamic| dynamic.bounds.clone())
+        .chain(
+            score
+                .repeat_marks
+                .iter()
+                .filter_map(|mark| mark.bounds.clone()),
+        )
+        .collect();
+    symbol_bounds.extend(additional_bounds.iter().cloned());
     for (index, staff) in score.staves.iter().enumerate() {
         report(
-            9,
+            10,
             "Match notes and rests with symbols",
             Some((index + 1, staff_count)),
         );
-        let bounds: Vec<_> = score
-            .dynamics
-            .iter()
-            .filter(|dynamic| dynamic.staff == index)
-            .filter_map(|dynamic| dynamic.bounds.clone())
-            .chain(
-                score
-                    .repeat_marks
-                    .iter()
-                    .filter(|mark| mark.staff == index)
-                    .filter_map(|mark| mark.bounds.clone()),
-            )
-            .collect();
-        if bounds.is_empty() {
+        if !symbols_need_recheck(
+            staff,
+            &head_candidates[index],
+            &score.rests,
+            &additional_bounds,
+        ) {
             continue;
         }
-        let mut local = staff.clone();
-        local.header.key_bounds.extend(bounds);
-        local.header.key_bounds.extend(
-            score
-                .key_changes
-                .iter()
-                .filter(|change| change.staff == index)
-                .flat_map(|change| change.bounds.clone()),
-        );
-        local.header.key_bounds.extend(
-            score
-                .time_changes
-                .iter()
-                .filter(|change| change.staff == index)
-                .flat_map(|change| change.bounds.clone()),
-        );
-        let rests = crate::symbols::recognize_rests(&binary, &local, index);
+        let local = with_symbol_exclusions(staff, &symbol_bounds);
+        let rests = rest_candidates[index].recognize(&local, index);
         score.notes.retain(|note| note.staff != index);
-        score
-            .notes
-            .extend(detect_notes(&binary, &local, index, &rests));
+        score.notes.extend(detect_notes(
+            &binary,
+            &local,
+            index,
+            &rests,
+            &head_candidates[index],
+        ));
         score.rests.retain(|rest| rest.staff != index);
         score.rests.extend(rests);
         score.barlines.retain(|bar| bar.staff != index);
@@ -381,7 +504,7 @@ pub fn recognize_with_progress(
             .barlines
             .extend(detect_barlines(&binary, &local, index, &score.notes));
     }
-    report(10, "Assign accidentals and articulations", None);
+    report(11, "Assign accidentals and articulations", None);
     // Reanalysis appends changed rows; retain document order for navigation,
     // exports, and callers iterating the stored objects directly.
     score
@@ -401,14 +524,99 @@ pub fn recognize_with_progress(
             })
     });
     score.recompute_accidentals();
-    crate::symbols::recognize_articulations(&binary, &mut score);
-    report(11, "Detect slurs, ties and dynamic wedges", None);
+    crate::symbols::recognize_articulations_with_workers(&binary, &mut score, workers);
+    report(12, "Detect slurs, ties and dynamic wedges", None);
     crate::score_structure::assign_parts(&binary, &mut score);
     assign_beams(&binary, &mut score);
-    score.spans = crate::spans::recognize(&binary, &score);
+    score.spans = crate::spans::recognize_with_workers(&binary, &score, workers);
     score.recompute_accidentals();
-    report(12, "Recognition complete", None);
+    report(NOTATION_STEPS, "Recognition complete", None);
     score
+}
+
+struct StaffRecognition<'a> {
+    notes: Vec<Note>,
+    rests: Vec<Rest>,
+    heads: Vec<crate::symbols::Notehead>,
+    rest_candidates: crate::symbols::RestCandidates<'a>,
+    timings: Vec<RecognitionTiming>,
+}
+
+fn recognize_initial_staff<'a>(
+    binary: &'a GrayImage,
+    staff: &Staff,
+    index: usize,
+) -> StaffRecognition<'a> {
+    let mut timings = Vec::new();
+    let mut record = |operation, elapsed| {
+        timings.push(RecognitionTiming {
+            operation,
+            staff: index + 1,
+            elapsed,
+        });
+    };
+    let started = Instant::now();
+    let rest_candidates = crate::symbols::RestCandidates::new(binary, staff, index);
+    let rests = rest_candidates.recognize(staff, index);
+    record("Detect rests", started.elapsed());
+    let started = Instant::now();
+    let heads = crate::symbols::recognize_noteheads(binary, staff);
+    record("Detect raw noteheads", started.elapsed());
+    let notes = detect_notes_with_timing(binary, staff, index, &rests, &heads, record);
+    StaffRecognition {
+        notes,
+        rests,
+        heads,
+        rest_candidates,
+        timings,
+    }
+}
+
+fn symbol_intersects_staff(staff: &Staff, bounds: &SymbolBounds) -> bool {
+    let gap = staff.spacing();
+    bounds.right >= staff.left - gap * 0.3
+        && bounds.left <= staff.right + gap * 0.3
+        && bounds.bottom >= staff.lines[0] - gap * 6.0
+        && bounds.top <= staff.lines[4] + gap * 6.0
+}
+
+fn symbols_need_recheck(
+    staff: &Staff,
+    candidates: &[crate::symbols::Notehead],
+    rests: &[Rest],
+    bounds: &[SymbolBounds],
+) -> bool {
+    let gap = staff.spacing();
+    bounds.iter().any(|bounds| {
+        symbol_intersects_staff(staff, bounds)
+            && (
+                // Symbols crossing the staff can also change barline detection.
+                (bounds.bottom >= staff.lines[0] && bounds.top <= staff.lines[4])
+                    // Cover the head and the complete accidental search corridor,
+                    // including templates' padding and staff-position snapping.
+                    || candidates.iter().any(|head| {
+                        bounds.left <= head.x + gap * 0.35
+                            && bounds.right >= head.x - gap * 3.6
+                            && bounds.top <= head.y + gap * 3.0
+                            && bounds.bottom >= head.y - gap * 4.0
+                    })
+                    || rests.iter().any(|rest| bounds.contains(rest.x, rest.y))
+            )
+    })
+}
+
+/// A temporary recognition view; foreign symbols must not become part of the
+/// saved staff's key signature. Keep the original pixels and staff geometry.
+fn with_symbol_exclusions(staff: &Staff, bounds: &[SymbolBounds]) -> Staff {
+    let mut local = staff.clone();
+    local.header.key_bounds.extend(
+        bounds
+            .iter()
+            .filter(|bounds| symbol_intersects_staff(staff, bounds))
+            .filter(|bounds| !staff.header.symbol_bounds().any(|own| own == *bounds))
+            .cloned(),
+    );
+    local
 }
 
 fn is_detached_open_head(binary: &GrayImage, staff: &Staff, note: &Note) -> bool {
@@ -445,17 +653,12 @@ fn detect_barlines(
             note.staff == staff_index
                 && (note.x - column as f32).abs() < gap * 0.85
                 && !is_detached_open_head(binary, staff, note)
-        }) || [&staff.header.clef_bounds, &staff.header.time_bounds]
-            .into_iter()
-            .flatten()
-            .chain(staff.header.key_bounds.iter())
-            .any(|bounds| {
-                column as f32 >= bounds.left
-                    && column as f32 <= bounds.right
-                    && bounds.bottom >= staff.lines[0]
-                    && bounds.top <= staff.lines[4]
-            })
-        {
+        }) || staff.header.symbol_bounds().any(|bounds| {
+            column as f32 >= bounds.left
+                && column as f32 <= bounds.right
+                && bounds.bottom >= staff.lines[0]
+                && bounds.top <= staff.lines[4]
+        }) {
             continue;
         }
         if let Some(last) = strokes.last_mut()
@@ -718,16 +921,40 @@ fn detect_notes(
     staff: &Staff,
     staff_index: usize,
     rests: &[Rest],
+    candidates: &[crate::symbols::Notehead],
 ) -> Vec<Note> {
+    detect_notes_with_timing(binary, staff, staff_index, rests, candidates, |_, _| {})
+}
+
+fn detect_notes_with_timing(
+    binary: &GrayImage,
+    staff: &Staff,
+    staff_index: usize,
+    rests: &[Rest],
+    candidates: &[crate::symbols::Notehead],
+    mut timing: impl FnMut(&'static str, Elapsed),
+) -> Vec<Note> {
+    let started = Instant::now();
     let gap = staff.spacing();
     let mut notes = Vec::new();
-    let mut heads = crate::symbols::recognize_noteheads(binary, staff);
+    // Excluded glyph loops must not influence stem/chord cleanup or accidental
+    // searches for real notes. This also avoids repeating those expensive steps
+    // for every clef, key, meter and later-discovered symbol candidate.
+    let mut heads: Vec<_> = candidates
+        .iter()
+        .filter(|head| !crate::symbols::notehead_is_excluded(staff, head.x, head.y))
+        .cloned()
+        .collect();
     let mut flags = HashMap::new();
     remove_stem_artifacts(binary, staff, &mut heads, &mut flags);
+    timing("Clean notehead candidates", started.elapsed());
+    let started = Instant::now();
     let accidentals: Vec<_> = heads
         .iter()
         .map(|head| crate::symbols::recognize_accidental(binary, staff, head.x, head.y))
         .collect();
+    timing("Detect note accidentals", started.elapsed());
+    let started = Instant::now();
     let accidental_bounds: Vec<_> = accidentals
         .iter()
         .filter_map(|accidental| accidental.as_ref().map(|(_, bounds)| bounds.clone()))
@@ -740,24 +967,14 @@ fn detect_notes(
         if !has_required_ledger(binary, staff, x, y) {
             continue;
         }
-        if [&staff.header.clef_bounds, &staff.header.time_bounds]
-            .into_iter()
-            .flatten()
-            .chain(staff.header.key_bounds.iter())
-            .any(|bounds| {
-                x >= bounds.left - gap * 0.3
-                    && x <= bounds.right + gap * 0.3
-                    && y >= bounds.top - gap * 0.3
-                    && y <= bounds.bottom + gap * 0.3
-            })
-            || rests
-                .iter()
-                .filter_map(|rest| rest.bounds.as_ref())
-                .any(|bounds| bounds.contains(x, y))
+        if rests
+            .iter()
+            .filter_map(|rest| rest.bounds.as_ref())
+            .any(|bounds| bounds.contains(x, y))
         {
             continue;
         }
-        let pitch = staff.pitch_at(y);
+        let pitch = staff.pitch_at_x(x, y);
         if !(0..=69).contains(&pitch) {
             continue;
         }
@@ -822,6 +1039,7 @@ fn detect_notes(
     }
     notes.sort_by(|first, second| first.x.total_cmp(&second.x));
     assign_triplets(binary, staff, rests, &mut notes);
+    timing("Classify notes", started.elapsed());
     notes
 }
 
@@ -1392,6 +1610,187 @@ pub fn demo_image() -> GrayImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_forward_progress(progress: &[RecognitionProgress], staff_count: usize) {
+        assert_eq!(progress.first().unwrap().fraction(), 0.0);
+        assert_eq!(progress.last().unwrap().fraction(), 1.0);
+        for pair in progress.windows(2) {
+            assert!(
+                pair[1].fraction() >= pair[0].fraction(),
+                "progress went backwards: {:?} -> {:?}",
+                pair[0],
+                pair[1],
+            );
+            assert_eq!(pair[0].total_steps, pair[1].total_steps);
+        }
+        for step in progress {
+            if let Some((current, total)) = step.staff {
+                assert_eq!(total, staff_count);
+                assert!((1..=total).contains(&current), "{step:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn progress_preserves_staff_bounds_and_lyric_steps_on_empty_and_single_staff_pages() {
+        let demo = demo_image();
+        let single = image::imageops::crop_imm(&demo, 0, 0, demo.width(), 230).to_image();
+        let blank = GrayImage::from_pixel(100, 100, Luma([255]));
+        for (image, staff_count) in [(&blank, 0), (&single, 1)] {
+            for workers in [1, 2] {
+                for lyrics in [false, true] {
+                    // The blank page exercises the scanned-text progress step;
+                    // the populated page exercises the existing PDF-text path.
+                    let text = if staff_count == 0 {
+                        Vec::new()
+                    } else {
+                        vec![crate::model::TextGlyph {
+                            text: "la".into(),
+                            baseline: 200.0,
+                            bounds: SymbolBounds {
+                                left: 230.0,
+                                top: 185.0,
+                                right: 245.0,
+                                bottom: 200.0,
+                            },
+                        }]
+                    };
+                    let mut progress = Vec::new();
+                    let score = recognize_with_timing(
+                        image,
+                        text,
+                        RecognitionOptions { lyrics },
+                        workers,
+                        |step| progress.push(step),
+                        |_| {},
+                    )
+                    .unwrap();
+                    assert_eq!(score.staves.len(), staff_count);
+                    assert_forward_progress(&progress, staff_count);
+                    assert_eq!(
+                        progress.last().unwrap().total_steps,
+                        if lyrics {
+                            NOTATION_AND_LYRICS_STEPS
+                        } else {
+                            NOTATION_STEPS
+                        }
+                    );
+                    assert_eq!(
+                        progress
+                            .iter()
+                            .any(|step| step.stage == "Recognize scanned text"),
+                        lyrics && staff_count == 0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn serial_and_two_worker_recognition_preserve_complete_scores_and_exports() {
+        let source = demo_image();
+        let caller = std::thread::current().id();
+        for scale in [1.0, 0.75] {
+            let image = image::imageops::resize(
+                &source,
+                (source.width() as f32 * scale) as u32,
+                (source.height() as f32 * scale) as u32,
+                image::imageops::FilterType::Triangle,
+            );
+            let recognize = |workers| {
+                let progress = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let mut timings = Vec::new();
+                let score = recognize_with_timing(
+                    &image,
+                    Vec::new(),
+                    RecognitionOptions::default(),
+                    workers,
+                    |step| {
+                        assert_eq!(std::thread::current().id(), caller);
+                        progress.borrow_mut().push(step);
+                    },
+                    |timing| {
+                        assert_eq!(std::thread::current().id(), caller);
+                        timings.push((timing.staff, timing.operation));
+                    },
+                )
+                .unwrap();
+                score.validate().unwrap();
+                assert_eq!(score.staves.len(), 2);
+                assert!(!score.notes.is_empty());
+                assert_forward_progress(&progress.borrow(), score.staves.len());
+                timings.sort_unstable();
+                assert_eq!(timings.len(), 12);
+                (score, timings)
+            };
+            let (serial, serial_timings) = recognize(1);
+            let (parallel, parallel_timings) = recognize(2);
+            assert_eq!(serial_timings, parallel_timings);
+            assert_eq!(
+                serde_json::to_vec(&serial).unwrap(),
+                serde_json::to_vec(&parallel).unwrap()
+            );
+            assert_eq!(
+                crate::musicxml::export_pages(&[&serial], "Worker regression")
+                    .unwrap()
+                    .xml,
+                crate::musicxml::export_pages(&[&parallel], "Worker regression")
+                    .unwrap()
+                    .xml,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires LIBREOMR_IMAGASY_TEST_PDF pointing to the 44-page Imagasy score"]
+    fn external_imagasy_first_page_keys_and_percussion_clefs() {
+        let path = std::env::var_os("LIBREOMR_IMAGASY_TEST_PDF").unwrap();
+        let pages = crate::document_import::open_document(std::path::Path::new(&path)).unwrap();
+        assert_eq!(pages.len(), 44);
+        let image = straighten(pages[0].render().unwrap());
+        let binary = threshold(&image, 170, ThresholdType::Binary);
+        let staves = detect_staves(&binary);
+        assert_eq!(staves.len(), 26);
+        let keys = [
+            -4, -4, -4, -1, -2, -2, -2, -2, -4, -1, -2, -1, -3, -3, -2, -2, -4, -4, -2, -4, -4, -4,
+            -4,
+        ];
+        for (index, staff) in staves.iter().enumerate() {
+            let header = crate::symbols::recognize_header(&binary, staff);
+            if index < keys.len() {
+                assert_ne!(header.clef, Clef::Unknown, "staff {}", index + 1);
+                assert_eq!(
+                    header.key_signature,
+                    Some(crate::model::KeySignature {
+                        fifths: keys[index]
+                    }),
+                    "staff {}: {header:?}",
+                    index + 1
+                );
+                assert_eq!(header.key_bounds.len(), keys[index].unsigned_abs() as usize);
+            } else {
+                assert_eq!(
+                    header.clef,
+                    Clef::Percussion,
+                    "staff {}: {header:?}",
+                    index + 1
+                );
+                assert!(header.clef_bounds.is_some());
+                assert!(header.key_signature.is_none());
+            }
+        }
+        let mut percussion = staves[23].clone();
+        percussion.header = crate::symbols::recognize_header(&binary, &percussion);
+        let bars = detect_barlines(&binary, &percussion, 23, &[]);
+        let (changes, keys) =
+            crate::symbols::recognize_clef_changes(&binary, &percussion, 23, &bars);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].clef, Clef::Treble);
+        assert!((3700.0..4000.0).contains(&changes[0].x), "{changes:?}");
+        assert_eq!(keys.len(), 1, "{keys:?}");
+        assert_eq!(keys[0].key_signature.fifths, -4);
+        assert_eq!(keys[0].bounds.len(), 4);
+    }
 
     #[test]
     fn part_label_ink_does_not_move_staff_left_edge() {

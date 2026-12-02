@@ -11,6 +11,10 @@ use libreomr::rhythm::MeasureValidity;
 
 const GAP: f32 = 12.0;
 
+fn note_level(staff: &libreomr::model::Staff, note: &libreomr::model::Note) -> f32 {
+    (staff.y_at_pitch_x(note.x, note.pitch) - staff.lines[0]) / staff.spacing()
+}
+
 #[derive(Clone, Copy)]
 struct NoteStem {
     x: f32,
@@ -37,7 +41,6 @@ fn beam_geometry(
     map_x: impl Fn(f32) -> f32,
 ) -> (HashMap<usize, NoteStem>, Vec<BeamSegment>) {
     let staff = &score.staves[staff_index];
-    let relative = |pitch| (staff.y_at_pitch(pitch) - staff.lines[0]) / staff.spacing();
     let mut stems = HashMap::new();
     let mut segments = Vec::new();
     for group in libreomr::beams::groups(score, staff_index) {
@@ -47,7 +50,7 @@ fn beam_geometry(
             .flatten()
             .map(|&i| &score.notes[i])
             .collect();
-        let level = notes.iter().map(|n| relative(n.pitch)).sum::<f32>() / notes.len() as f32;
+        let level = notes.iter().map(|n| note_level(staff, n)).sum::<f32>() / notes.len() as f32;
         let first = notes[0];
         let down = voices.stem_down(first.x, first.voice, level);
         let sign = if down { 1.0 } else { -1.0 };
@@ -74,7 +77,7 @@ fn beam_geometry(
         let chord_level = |i: usize| {
             group.chords[i]
                 .iter()
-                .map(|&i| relative(score.notes[i].pitch))
+                .map(|&i| note_level(staff, &score.notes[i]))
                 .sum::<f32>()
                 / group.chords[i].len() as f32
         };
@@ -91,7 +94,7 @@ fn beam_geometry(
                 let note = &score.notes[index];
                 let length =
                     (3.3 + note.duration.flag_count().saturating_sub(2) as f32 * 0.5) * scale;
-                let tip = relative(note.pitch) + sign * length - slope * (stem_x(chord) - x0);
+                let tip = note_level(staff, note) + sign * length - slope * (stem_x(chord) - x0);
                 intercept = if down {
                     intercept.max(tip)
                 } else {
@@ -104,7 +107,7 @@ fn beam_geometry(
             let tip = intercept + slope * (x - x0);
             let base = heads
                 .iter()
-                .map(|&i| relative(score.notes[i].pitch))
+                .map(|&i| note_level(staff, &score.notes[i]))
                 .reduce(|a, b| if down { a.min(b) } else { a.max(b) })
                 .unwrap();
             for &index in heads {
@@ -150,7 +153,6 @@ fn stem_geometry(
 ) -> (HashMap<usize, NoteStem>, Vec<BeamSegment>) {
     let (mut stems, segments) = beam_geometry(score, staff_index, voices, &map_x);
     let staff = &score.staves[staff_index];
-    let relative = |pitch| (staff.y_at_pitch(pitch) - staff.lines[0]) / staff.spacing();
     let mut notes: Vec<_> = score
         .notes
         .iter()
@@ -195,7 +197,7 @@ fn stem_geometry(
         let first = &score.notes[chord[0]];
         let levels: Vec<_> = chord
             .iter()
-            .map(|&i| relative(score.notes[i].pitch))
+            .map(|&i| note_level(staff, &score.notes[i]))
             .collect();
         let down = voices.stem_down(
             first.x,
@@ -628,6 +630,7 @@ enum Item {
     Bar(usize),
     KeyChange(usize),
     TimeChange(usize),
+    ClefChange(usize),
 }
 
 #[derive(Clone)]
@@ -777,6 +780,7 @@ impl Item {
             Self::Rest(index) if score.rests[index].measures.is_some() => 92.0,
             Self::Rest(index) => 32.0 + f32::from(score.rests[index].dots) * 7.0,
             Self::Bar(_) => 24.0,
+            Self::ClefChange(_) => 52.0,
             Self::KeyChange(index) => key_change_symbols(score, index).len() as f32 * 9.0 + 24.0,
             Self::TimeChange(index) => match score.time_changes[index].time_signature {
                 TimeSignature::Meter { beats, beat_unit } => {
@@ -1016,6 +1020,7 @@ impl Preview {
                         Item::Bar(i) => score.barlines[i].x,
                         Item::KeyChange(i) => score.key_changes[i].x,
                         Item::TimeChange(i) => score.time_changes[i].x,
+                        Item::ClefChange(i) => score.staves[row.staff].header.clef_changes[i].x,
                     };
                     *position = axis.map_x(source);
                 }
@@ -1415,6 +1420,8 @@ impl Preview {
             }
         };
         let mut staff = score.staves.get(staff_index)?.clone();
+        staff.header.clef = staff.clef_at(source_x);
+        staff.header.clef_changes.clear();
         staff.header.time_signature = score.time_signature_before(staff_index, source_x);
         if let Some(change) = score
             .key_changes
@@ -1479,6 +1486,14 @@ impl Preview {
             .filter(|(_, note)| note.staff == staff_index)
             .map(|(index, note)| (note.x, Item::Note(index)))
             .chain(
+                staff
+                    .header
+                    .clef_changes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, change)| (change.x, Item::ClefChange(index))),
+            )
+            .chain(
                 score
                     .rests
                     .iter()
@@ -1513,8 +1528,9 @@ impl Preview {
             .collect();
         let priority = |item| match item {
             Item::Bar(_) => 0,
-            Item::KeyChange(_) | Item::TimeChange(_) => 1,
-            _ => 2,
+            Item::ClefChange(_) => 1,
+            Item::KeyChange(_) | Item::TimeChange(_) => 2,
+            _ => 3,
         };
         items.sort_by(|first, second| {
             first
@@ -1530,7 +1546,9 @@ impl Preview {
             90.0 + f32::from(key_count) * 9.0 + if time_signature.is_some() { 40.0 } else { 0.0 };
         let mut positioned = Vec::new();
         let mut cursor = header_width;
-        if let Some((_, item @ (Item::KeyChange(_) | Item::TimeChange(_)))) = items.first() {
+        if let Some((_, item @ (Item::ClefChange(_) | Item::KeyChange(_) | Item::TimeChange(_)))) =
+            items.first()
+        {
             cursor += item.width(score) * 0.5;
         }
         for (index, &(source_x, item)) in items.iter().enumerate() {
@@ -1557,7 +1575,6 @@ impl Preview {
             }
             positioned.push((cursor, item));
         }
-        let relative = |pitch| (staff.y_at_pitch(pitch) - staff.lines[0]) / staff.spacing();
         let (note_stems, _) = stem_geometry(score, staff_index, &voices, |source| {
             positioned
                 .iter()
@@ -1574,12 +1591,21 @@ impl Preview {
             Clef::Unknown => -3.2_f32,
             Clef::Treble | Clef::Treble8vb => -1.0,
             Clef::Bass => -0.2,
+            Clef::Percussion => 0.5,
         };
         let mut lower = if staff.header.clef == Clef::Bass {
             4.5_f32
         } else {
             5.0
         };
+        for change in &staff.header.clef_changes {
+            upper = upper.min(if change.clef == Clef::Percussion {
+                0.5
+            } else {
+                -1.5
+            });
+            lower = lower.max(5.5);
+        }
         if key_count > 0
             || items
                 .iter()
@@ -1593,7 +1619,7 @@ impl Preview {
             .enumerate()
             .filter(|(_, note)| note.staff == staff_index)
         {
-            let level = relative(note.pitch);
+            let level = note_level(staff, note);
             let shared_stem = note_stems.get(&index);
             let down = shared_stem.map_or_else(
                 || voices.stem_down(note.x, note.voice, level),
@@ -2061,13 +2087,24 @@ impl Preview {
         }
         self.glyph(
             ui,
-            if clef == Clef::Bass {
-                '\u{e062}'
-            } else {
-                '\u{e050}'
+            match clef {
+                Clef::Bass => '\u{e062}',
+                Clef::Percussion => '\u{e069}',
+                _ => '\u{e050}',
             },
-            point(20.0, if clef == Clef::Bass { -0.1 } else { -1.0 }),
-            GAP * if clef == Clef::Bass { 3.6 } else { 6.0 },
+            point(
+                20.0,
+                match clef {
+                    Clef::Bass => -0.1,
+                    Clef::Percussion => 1.0,
+                    _ => -1.0,
+                },
+            ),
+            GAP * match clef {
+                Clef::Bass => 3.6,
+                Clef::Percussion => 2.0,
+                _ => 6.0,
+            },
             Vec2::ZERO,
             Color32::BLACK,
         );
@@ -2260,7 +2297,7 @@ impl Preview {
                     let shared_stem = note_stems.get(&index);
                     let x = shared_stem.map_or(x, |stem| stem.head_x);
                     let note_scale = note.notation_scale();
-                    let level = relative(note.pitch);
+                    let level = note_level(staff, note);
                     let at = point(x, level);
                     let color = if selected == Some(Selection::Note(index))
                         || self.selection.contains(&Selection::Note(index))
@@ -2502,7 +2539,7 @@ impl Preview {
                         let mut heads: Vec<_> = note_stems
                             .iter()
                             .filter(|(_, other)| other.owner == stem.owner)
-                            .map(|(&i, _)| point(stem.head_x, relative(score.notes[i].pitch)).y)
+                            .map(|(&i, _)| point(stem.head_x, note_level(staff, &score.notes[i])).y)
                             .collect();
                         heads.sort_by(f32::total_cmp);
                         let mut cursor = stem_bounds.top();
@@ -2637,6 +2674,38 @@ impl Preview {
                         clicked = Some(Selection::Rest(index));
                     }
                 }
+                Item::ClefChange(index) => {
+                    let change = &staff.header.clef_changes[index];
+                    let (character, top, height) = match change.clef {
+                        Clef::Bass => ('\u{e062}', -0.1, 3.6),
+                        Clef::Percussion => ('\u{e069}', 1.0, 2.0),
+                        _ => ('\u{e050}', -1.0, 6.0),
+                    };
+                    self.glyph(
+                        ui,
+                        character,
+                        point(x - 14.0, top),
+                        GAP * height,
+                        Vec2::ZERO,
+                        Color32::BLACK,
+                    );
+                    if change.clef == Clef::Treble8vb {
+                        self.glyph(
+                            ui,
+                            '\u{e088}',
+                            point(x - 6.0, 5.2),
+                            GAP * 0.7,
+                            Vec2::ZERO,
+                            Color32::BLACK,
+                        );
+                    }
+                    ui.interact(
+                        Rect::from_center_size(point(x, 2.0), Vec2::new(48.0, GAP * 8.0) * scale),
+                        ui.id().with(("clef_change", index)),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(change.clef.label());
+                }
                 Item::TimeChange(index) => {
                     let color = if selected == Some(Selection::TimeChange(index))
                         || self.selection.contains(&Selection::TimeChange(index))
@@ -2674,6 +2743,7 @@ impl Preview {
                     }
                 }
                 Item::KeyChange(index) => {
+                    let clef = staff.clef_at(score.key_changes[index].x);
                     let color = if selected == Some(Selection::KeyChange(index))
                         || self.selection.contains(&Selection::KeyChange(index))
                     {
@@ -2689,14 +2759,16 @@ impl Preview {
                             character,
                             point(
                                 x - item.width(score) * 0.5 + 12.0 + ordinal as f32 * 9.0,
-                                relative(
+                                (staff.y_at_pitch_x(
+                                    score.key_changes[index].x,
                                     pitch
                                         - match clef {
                                             Clef::Bass => 14,
                                             Clef::Treble8vb => 7,
                                             _ => 0,
                                         },
-                                ),
+                                ) - staff.lines[0])
+                                    / staff.spacing(),
                             ),
                             notation_height(character),
                             Vec2::new(0.0, if character == '\u{e260}' { 0.78 } else { 0.5 }),
@@ -3000,6 +3072,117 @@ impl Preview {
 mod tests {
     use super::*;
     use libreomr::model::{Barline, KeyChange, KeySignature, Staff, StaffHeader};
+
+    #[test]
+    fn percussion_preview_uses_the_percussion_glyph_and_preserves_staff_coordinates() {
+        let score = Score {
+            staves: vec![Staff {
+                lines: [60.0, 80.0, 100.0, 120.0, 140.0],
+                left: 20.0,
+                right: 400.0,
+                header: StaffHeader {
+                    clef: Clef::Percussion,
+                    ..Default::default()
+                },
+            }],
+            ..Score::default()
+        };
+        for size in [Vec2::new(760.0, 520.0), Vec2::new(1280.0, 820.0)] {
+            let context = egui::Context::default();
+            let mut preview = Preview::default();
+            let before = serde_json::to_value(&score).unwrap();
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        preview.show(ui, &score, 0, None);
+                    });
+                },
+            );
+            assert!(!output.shapes.is_empty());
+            assert!(
+                preview
+                    .glyphs
+                    .keys()
+                    .any(|(character, _)| *character == '\u{e069}')
+            );
+            assert!(
+                !preview
+                    .glyphs
+                    .keys()
+                    .any(|(character, _)| *character == '\u{e050}')
+            );
+            assert_eq!(before, serde_json::to_value(&score).unwrap());
+        }
+    }
+
+    #[test]
+    fn inline_clef_changes_render_all_glyphs_and_keep_notes_and_object_context_aligned() {
+        use libreomr::model::ClefChange;
+        let mut score = Score {
+            staves: vec![Staff {
+                lines: [60.0, 80.0, 100.0, 120.0, 140.0],
+                left: 20.0,
+                right: 500.0,
+                header: StaffHeader {
+                    clef: Clef::Percussion,
+                    clef_changes: vec![
+                        ClefChange {
+                            x: 150.0,
+                            clef: Clef::Bass,
+                            bounds: None,
+                            confirmed: true,
+                        },
+                        ClefChange {
+                            x: 300.0,
+                            clef: Clef::Treble,
+                            bounds: None,
+                            confirmed: true,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            }],
+            ..Score::default()
+        };
+        for x in [80.0, 220.0, 380.0] {
+            score.add_note(x, 140.0);
+        }
+        assert_eq!(
+            score
+                .notes
+                .iter()
+                .map(|note| note_level(&score.staves[0], note))
+                .collect::<Vec<_>>(),
+            [4.0, 4.0, 4.0]
+        );
+        let isolated = Preview::isolate_object(&score, Selection::Note(1)).unwrap();
+        assert_eq!(isolated.staves[0].header.clef, Clef::Bass);
+        assert!(isolated.staves[0].header.clef_changes.is_empty());
+        for size in [Vec2::new(760.0, 520.0), Vec2::new(1280.0, 820.0)] {
+            let context = egui::Context::default();
+            let mut preview = Preview::default();
+            let before = serde_json::to_value(&score).unwrap();
+            let _output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        preview.show(ui, &score, 0, None);
+                    });
+                },
+            );
+            for character in ['\u{e069}', '\u{e062}', '\u{e050}'] {
+                assert!(preview.glyphs.keys().any(|(glyph, _)| *glyph == character));
+            }
+            assert_eq!(before, serde_json::to_value(&score).unwrap());
+        }
+    }
 
     fn choir_score() -> Score {
         use libreomr::model::{Lyric, StaffAssignment, Syllabic};

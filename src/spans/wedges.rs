@@ -18,19 +18,7 @@ fn open_fragments(image: &GrayImage, staff: &Staff, staff_index: usize) -> Vec<S
         ((bottom - top) as f32 * scale).round().max(1.0) as u32,
         imageops::FilterType::Triangle,
     );
-    for (_, y, pixel) in local.enumerate_pixels_mut() {
-        let row = top as f32 + y as f32 / scale;
-        pixel[0] = if pixel[0] < 220
-            && staff
-                .lines
-                .iter()
-                .all(|line| (row - line).abs() > gap * 0.16)
-        {
-            0
-        } else {
-            255
-        };
-    }
+    preparation::open_wedge_mask(staff, top, scale, &mut local);
     let labels = connected_components(&local, Connectivity::Eight, Luma([255]));
     let maximum = labels.pixels().map(|p| p[0]).max().unwrap_or(0) as usize;
     let mut components = vec![Vec::new(); maximum + 1];

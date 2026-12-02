@@ -60,8 +60,10 @@ The proposals shown are not a finished, corrected transcription.
 
 Published versions are available from
 [GitHub Releases](https://github.com/kabakakao/libreOMR/releases).
+The [0.3.1 release notes](docs/release-notes/0.3.1.md) describe faster recognition,
+percussion and inline clef changes, and responsive diagnostics for large scores.
 The [0.3.0 release notes](docs/release-notes/0.3.0.md) describe command-line export,
-large-score performance improvements and beam editing. The
+large-score display improvements and beam editing. The
 [0.2.0 release notes](docs/release-notes/0.2.0.md) describe multi-part scores,
 lyrics and offline OCR, voice editing, and bows and dynamic wedges across systems.
 

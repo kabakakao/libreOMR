@@ -6,6 +6,7 @@ use crate::model::{BowContinuation, NoteAnchor, Score, Span, SpanKind, Staff};
 #[cfg(test)]
 mod boundary_tests;
 mod contours;
+mod preparation;
 mod wedges;
 
 fn ink(image: &GrayImage, column: f32, row: f32) -> bool {
@@ -194,173 +195,40 @@ fn bind_bow(score: &Score, span: &mut Span, first: usize, last: usize) {
     span.end_anchor = Some(anchor(last, span.end));
 }
 
+#[cfg(test)]
 pub(crate) fn recognize(image: &GrayImage, score: &Score) -> Vec<Span> {
+    recognize_with_workers(image, score, 2)
+}
+
+pub(crate) fn recognize_with_workers(
+    image: &GrayImage,
+    score: &Score,
+    workers: usize,
+) -> Vec<Span> {
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let results = crate::recognition::parallel::ordered_map(
+        score.staves.len(),
+        workers.min(available),
+        |staff_index| {
+            let curves = contours::curves(
+                image,
+                &score.staves[staff_index],
+                staff_index,
+                &score.barlines,
+            );
+            let spans = recognize_staff(image, score, staff_index, &curves);
+            (curves, spans)
+        },
+        |_, _| {},
+    );
     let mut spans = Vec::new();
-    let contours: Vec<_> = score
-        .staves
-        .iter()
-        .enumerate()
-        .map(|(i, staff)| contours::curves(image, staff, i, &score.barlines))
-        .collect();
-    for (staff_index, staff) in score.staves.iter().enumerate() {
-        spans.extend(hairpins(image, staff, staff_index));
-        let gap = staff.spacing();
-        let mut notes: Vec<_> = score
-            .notes
-            .iter()
-            .filter(|note| note.staff == staff_index)
-            .collect();
-        notes.sort_by(|first, second| first.x.total_cmp(&second.x));
-        let mut candidates = Vec::new();
-        for curve in &contours[staff_index] {
-            if let Some((first, last)) = contours::endpoint_note(score, curve, false)
-                .zip(contours::endpoint_note(score, curve, true))
-                && score.bow_note_order(first, last)
-            {
-                let mut span = curve.clone();
-                span.kind = if score.tie_compatible(first, last) {
-                    SpanKind::Tie
-                } else {
-                    SpanKind::Slur
-                };
-                bind_bow(score, &mut span, first, last);
-                candidates.push((1.0, span));
-            }
-        }
-        for (first_index, first) in notes.iter().enumerate() {
-            for last in notes.iter().skip(first_index + 1) {
-                let width = (last.x - first.x) / gap;
-                if width > 80.0 {
-                    break;
-                }
-                if width < 1.1 {
-                    continue;
-                }
-                let first_note = score
-                    .notes
-                    .iter()
-                    .position(|n| std::ptr::eq(n, *first))
-                    .unwrap();
-                let last_note = score
-                    .notes
-                    .iter()
-                    .position(|n| std::ptr::eq(n, *last))
-                    .unwrap();
-                let kind = if score.tie_compatible(first_note, last_note) {
-                    SpanKind::Tie
-                } else {
-                    SpanKind::Slur
-                };
-                for side in [-1.0, 1.0] {
-                    // Prefer measured contours to templates for the same notes.
-                    if candidates.iter().any(|(q, s)| {
-                        *q == 1.0
-                            && s.height.signum() == side
-                            && s.start_anchor
-                                .as_ref()
-                                .is_some_and(|a| a.note == first_note)
-                            && s.end_anchor.as_ref().is_some_and(|a| a.note == last_note)
-                    }) {
-                        continue;
-                    }
-                    for offset in [0.1, 0.25, 0.4, 0.55, 0.8, 1.1, 1.4] {
-                        for height in [0.45, 0.65, 0.9, 1.2, 1.6, 2.1, 2.7, 3.6, 5.0] {
-                            if !(0.018..=0.28).contains(&(height / (width - 0.2))) {
-                                continue;
-                            }
-                            let span = Span {
-                                start_anchor: None,
-                                end_anchor: None,
-                                continuation: None,
-                                wedge_openings: None,
-                                staff: staff_index,
-                                kind,
-                                start: [first.x + gap * 0.1, first.y + side * gap * offset],
-                                end: [last.x - gap * 0.1, last.y + side * gap * offset],
-                                height: side * gap * height,
-                                confirmed: false,
-                            };
-                            if support(image, &span, staff, 0.0) < 0.45 {
-                                continue;
-                            }
-                            let Some(mut span) = fit_bow(image, staff, span) else {
-                                continue;
-                            };
-                            let quality = support(image, &span, staff, 0.0);
-                            if quality >= 0.8 && continuous_bow(image, staff, &span) {
-                                let first = score
-                                    .notes
-                                    .iter()
-                                    .position(|note| std::ptr::eq(note, *first))
-                                    .unwrap();
-                                let last = score
-                                    .notes
-                                    .iter()
-                                    .position(|note| std::ptr::eq(note, *last))
-                                    .unwrap();
-                                bind_bow(score, &mut span, first, last);
-                                candidates.push((quality, span));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        candidates.sort_by(|first, second| {
-            (second.0 * (second.1.end[0] - second.1.start[0]).sqrt())
-                .total_cmp(&(first.0 * (first.1.end[0] - first.1.start[0]).sqrt()))
-        });
-        let strong: Vec<_> = candidates
-            .iter()
-            .filter(|(quality, _)| *quality >= 0.87)
-            .map(|(_, span)| span.clone())
-            .collect();
-        candidates.retain(|(quality, span)| {
-            *quality >= 0.87
-                || strong.iter().any(|other| {
-                    (span.start[0] - other.start[0]).abs() < gap * 0.3
-                        && other.end[0] - span.end[0] > gap * 0.6
-                        && span.height.signum() == other.height.signum()
-                        && (span.end[1]
-                            - other.curve_point(
-                                (span.end[0] - other.start[0]) / (other.end[0] - other.start[0]),
-                            )[1])
-                            .abs()
-                            > gap * 0.35
-                })
-        });
-        for (_, span) in candidates {
-            if spans.iter().any(|other| {
-                if other.staff != span.staff
-                    || !matches!(other.kind, SpanKind::Slur | SpanKind::Tie)
-                {
-                    return false;
-                }
-                let overlap = span.end[0].min(other.end[0]) - span.start[0].max(other.start[0]);
-                let width = (span.end[0] - span.start[0]).min(other.end[0] - other.start[0]);
-                if overlap < width * 0.8 {
-                    return false;
-                }
-                let left = span.start[0].max(other.start[0]);
-                let distances: Vec<_> = (1..=10)
-                    .map(|sample| {
-                        let column = left + overlap * sample as f32 / 10.0;
-                        let first = span
-                            .curve_point((column - span.start[0]) / (span.end[0] - span.start[0]));
-                        let second = other.curve_point(
-                            (column - other.start[0]) / (other.end[0] - other.start[0]),
-                        );
-                        (first[1] - second[1]).abs()
-                    })
-                    .collect();
-                distances.iter().sum::<f32>() / 10.0 < gap * 0.26
-                    && distances.iter().all(|distance| *distance < gap * 0.35)
-            }) {
-                continue;
-            }
-            spans.push(span);
-        }
+    let mut contours = Vec::with_capacity(results.len());
+    for (curves, staff_spans) in results {
+        contours.push(curves);
+        spans.extend(staff_spans);
     }
+    // Staff-local duplicate suppression only compares spans of the same staff.
+    // Preserve staff order before connecting the dependent cross-system halves.
     spans.extend(continuations(image, score, &contours));
     wedges::attach_and_connect(image, score, &mut spans);
     spans.sort_by(|first, second| {
@@ -369,6 +237,170 @@ pub(crate) fn recognize(image: &GrayImage, score: &Score) -> Vec<Span> {
             .cmp(&second.staff)
             .then_with(|| first.start[0].total_cmp(&second.start[0]))
     });
+    spans
+}
+
+fn recognize_staff(
+    image: &GrayImage,
+    score: &Score,
+    staff_index: usize,
+    contours: &[Span],
+) -> Vec<Span> {
+    let staff = &score.staves[staff_index];
+    let mut spans = hairpins(image, staff, staff_index);
+    let gap = staff.spacing();
+    let mut notes: Vec<_> = score
+        .notes
+        .iter()
+        .filter(|note| note.staff == staff_index)
+        .collect();
+    notes.sort_by(|first, second| first.x.total_cmp(&second.x));
+    let mut candidates = Vec::new();
+    for curve in contours {
+        if let Some((first, last)) = contours::endpoint_note(score, curve, false)
+            .zip(contours::endpoint_note(score, curve, true))
+            && score.bow_note_order(first, last)
+        {
+            let mut span = curve.clone();
+            span.kind = if score.tie_compatible(first, last) {
+                SpanKind::Tie
+            } else {
+                SpanKind::Slur
+            };
+            bind_bow(score, &mut span, first, last);
+            candidates.push((1.0, span));
+        }
+    }
+    for (first_index, first) in notes.iter().enumerate() {
+        for last in notes.iter().skip(first_index + 1) {
+            let width = (last.x - first.x) / gap;
+            if width > 80.0 {
+                break;
+            }
+            if width < 1.1 {
+                continue;
+            }
+            let first_note = score
+                .notes
+                .iter()
+                .position(|n| std::ptr::eq(n, *first))
+                .unwrap();
+            let last_note = score
+                .notes
+                .iter()
+                .position(|n| std::ptr::eq(n, *last))
+                .unwrap();
+            let kind = if score.tie_compatible(first_note, last_note) {
+                SpanKind::Tie
+            } else {
+                SpanKind::Slur
+            };
+            for side in [-1.0, 1.0] {
+                // Prefer measured contours to templates for the same notes.
+                if candidates.iter().any(|(q, s)| {
+                    *q == 1.0
+                        && s.height.signum() == side
+                        && s.start_anchor
+                            .as_ref()
+                            .is_some_and(|a| a.note == first_note)
+                        && s.end_anchor.as_ref().is_some_and(|a| a.note == last_note)
+                }) {
+                    continue;
+                }
+                for offset in [0.1, 0.25, 0.4, 0.55, 0.8, 1.1, 1.4] {
+                    for height in [0.45, 0.65, 0.9, 1.2, 1.6, 2.1, 2.7, 3.6, 5.0] {
+                        if !(0.018..=0.28).contains(&(height / (width - 0.2))) {
+                            continue;
+                        }
+                        let span = Span {
+                            start_anchor: None,
+                            end_anchor: None,
+                            continuation: None,
+                            wedge_openings: None,
+                            staff: staff_index,
+                            kind,
+                            start: [first.x + gap * 0.1, first.y + side * gap * offset],
+                            end: [last.x - gap * 0.1, last.y + side * gap * offset],
+                            height: side * gap * height,
+                            confirmed: false,
+                        };
+                        if support(image, &span, staff, 0.0) < 0.45 {
+                            continue;
+                        }
+                        let Some(mut span) = fit_bow(image, staff, span) else {
+                            continue;
+                        };
+                        let quality = support(image, &span, staff, 0.0);
+                        if quality >= 0.8 && continuous_bow(image, staff, &span) {
+                            let first = score
+                                .notes
+                                .iter()
+                                .position(|note| std::ptr::eq(note, *first))
+                                .unwrap();
+                            let last = score
+                                .notes
+                                .iter()
+                                .position(|note| std::ptr::eq(note, *last))
+                                .unwrap();
+                            bind_bow(score, &mut span, first, last);
+                            candidates.push((quality, span));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by(|first, second| {
+        (second.0 * (second.1.end[0] - second.1.start[0]).sqrt())
+            .total_cmp(&(first.0 * (first.1.end[0] - first.1.start[0]).sqrt()))
+    });
+    let strong: Vec<_> = candidates
+        .iter()
+        .filter(|(quality, _)| *quality >= 0.87)
+        .map(|(_, span)| span.clone())
+        .collect();
+    candidates.retain(|(quality, span)| {
+        *quality >= 0.87
+            || strong.iter().any(|other| {
+                (span.start[0] - other.start[0]).abs() < gap * 0.3
+                    && other.end[0] - span.end[0] > gap * 0.6
+                    && span.height.signum() == other.height.signum()
+                    && (span.end[1]
+                        - other.curve_point(
+                            (span.end[0] - other.start[0]) / (other.end[0] - other.start[0]),
+                        )[1])
+                        .abs()
+                        > gap * 0.35
+            })
+    });
+    for (_, span) in candidates {
+        if spans.iter().any(|other| {
+            if other.staff != span.staff || !matches!(other.kind, SpanKind::Slur | SpanKind::Tie) {
+                return false;
+            }
+            let overlap = span.end[0].min(other.end[0]) - span.start[0].max(other.start[0]);
+            let width = (span.end[0] - span.start[0]).min(other.end[0] - other.start[0]);
+            if overlap < width * 0.8 {
+                return false;
+            }
+            let left = span.start[0].max(other.start[0]);
+            let distances: Vec<_> = (1..=10)
+                .map(|sample| {
+                    let column = left + overlap * sample as f32 / 10.0;
+                    let first =
+                        span.curve_point((column - span.start[0]) / (span.end[0] - span.start[0]));
+                    let second = other
+                        .curve_point((column - other.start[0]) / (other.end[0] - other.start[0]));
+                    (first[1] - second[1]).abs()
+                })
+                .collect();
+            distances.iter().sum::<f32>() / 10.0 < gap * 0.26
+                && distances.iter().all(|distance| *distance < gap * 0.35)
+        }) {
+            continue;
+        }
+        spans.push(span);
+    }
     spans
 }
 
@@ -588,27 +620,7 @@ fn hairpins(image: &GrayImage, staff: &Staff, staff_index: usize) -> Vec<Span> {
         ((bottom - top) as f32 * scale).round().max(1.0) as u32,
         imageops::FilterType::Triangle,
     );
-    for (column, row, pixel) in local.enumerate_pixels_mut() {
-        let original_y = top as f32 + row as f32 / scale;
-        let line = staff
-            .lines
-            .iter()
-            .any(|line| (original_y - line).abs() < gap * 0.12);
-        let crossing = ink(
-            image,
-            left as f32 + column as f32 / scale,
-            original_y - gap * 0.22,
-        ) && ink(
-            image,
-            left as f32 + column as f32 / scale,
-            original_y + gap * 0.22,
-        );
-        pixel[0] = if pixel[0] < 220 && (!line || crossing) {
-            0
-        } else {
-            255
-        };
-    }
+    preparation::curve_mask(image, staff, [left, top], scale, 220, &mut local);
     let labels = connected_components(&local, Connectivity::Eight, Luma([255]));
     let maximum = labels.pixels().map(|label| label[0]).max().unwrap_or(0) as usize;
     let mut bounds = vec![(u32::MAX, u32::MAX, 0, 0, 0_u32); maximum + 1];
@@ -818,6 +830,74 @@ mod tests {
     }
 
     #[test]
+    fn span_workers_preserve_local_bows_wedges_anchors_and_exports() {
+        for scale in [0.75, 1.0, 1.5] {
+            let (_, base) = fixture(scale);
+            let mut image =
+                GrayImage::from_pixel((640.0 * scale) as u32, (1000.0 * scale) as u32, Luma([255]));
+            let mut score = Score::default();
+            for staff in 0..3 {
+                let offset = staff as f32 * 300.0;
+                let mut row = base.staves[0].clone();
+                row.lines = row.lines.map(|line| line + offset * scale);
+                score.staves.push(row);
+                score.add_note(150.0 * scale, (150.0 + offset) * scale);
+                score.add_note(300.0 * scale, (150.0 + offset) * scale);
+                for (kind, y, height) in [
+                    (SpanKind::Tie, 166.0, 20.0),
+                    (SpanKind::Crescendo, 240.0, 12.0),
+                ] {
+                    draw(
+                        &mut image,
+                        &Span {
+                            staff,
+                            kind,
+                            start: [152.0 * scale, (y + offset) * scale],
+                            end: [298.0 * scale, (y + offset) * scale],
+                            height: height * scale,
+                            start_anchor: None,
+                            end_anchor: None,
+                            continuation: None,
+                            wedge_openings: None,
+                            confirmed: false,
+                        },
+                    );
+                }
+            }
+            let mut serial = score.clone();
+            serial.spans = recognize_with_workers(&image, &serial, 1);
+            let mut parallel = score;
+            parallel.spans = recognize_with_workers(&image, &parallel, 2);
+            for staff in 0..3 {
+                for kind in [SpanKind::Tie, SpanKind::Crescendo] {
+                    assert!(
+                        serial
+                            .spans
+                            .iter()
+                            .any(|span| span.staff == staff && span.kind == kind),
+                        "scale={scale}, staff={staff}, kind={kind:?}: {:?}",
+                        serial.spans
+                    );
+                }
+            }
+            serial.validate().unwrap();
+            parallel.validate().unwrap();
+            assert_eq!(
+                serde_json::to_vec(&serial).unwrap(),
+                serde_json::to_vec(&parallel).unwrap()
+            );
+            assert_eq!(
+                crate::musicxml::export_pages(&[&serial], "Span worker regression")
+                    .unwrap()
+                    .xml,
+                crate::musicxml::export_pages(&[&parallel], "Span worker regression")
+                    .unwrap()
+                    .xml,
+            );
+        }
+    }
+
+    #[test]
     fn detects_hairpins_and_distinguishes_ties_from_slurs() {
         for scale in [0.75, 1.0, 1.5] {
             for kind in SpanKind::ALL {
@@ -1020,6 +1100,11 @@ mod tests {
                 );
                 draw(&mut image, &entry);
                 let spans = recognize(&image, &score);
+                assert_eq!(
+                    serde_json::to_vec(&spans).unwrap(),
+                    serde_json::to_vec(&recognize_with_workers(&image, &score, 1)).unwrap(),
+                    "cross-system halves must be identical with one or two workers"
+                );
                 assert_eq!(spans.len(), 1, "scale {scale}, side {side}: {spans:?}");
                 assert_eq!(spans[0].kind, SpanKind::Tie);
                 assert_eq!(spans[0].start_anchor.as_ref().unwrap().note, 0);

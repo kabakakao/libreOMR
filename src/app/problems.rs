@@ -21,6 +21,10 @@ impl Filter {
 #[derive(Default)]
 pub(super) struct Problems {
     cache: Option<Vec<Issue>>,
+    counts: [usize; 3],
+    visible: [Vec<usize>; 3],
+    revision: u64,
+    pending: Option<PendingCheck>,
     pub(super) show: bool,
     filter: Filter,
     cursor: Option<(u64, Issue)>,
@@ -28,9 +32,15 @@ pub(super) struct Problems {
     pub(super) open_system: bool,
 }
 
+struct PendingCheck {
+    revision: u64,
+    language: i18n::Language,
+    receiver: mpsc::Receiver<Vec<Issue>>,
+}
+
 impl Problems {
     pub(super) fn needs_refresh(&self) -> bool {
-        self.cache.is_none()
+        self.cache.is_none() && self.pending.is_none()
     }
 
     pub(super) fn reset_document(&mut self) {
@@ -41,10 +51,125 @@ impl Problems {
 
     pub(super) fn invalidate(&mut self) {
         self.cache = None;
+        self.counts = [0; 3];
+        for indices in &mut self.visible {
+            indices.clear();
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn install(&mut self, issues: Vec<Issue>) {
+        self.counts = [0; 3];
+        for indices in &mut self.visible {
+            indices.clear();
+        }
+        for (index, issue) in issues.iter().enumerate() {
+            let severity = match issue.severity {
+                Severity::Error => 0,
+                Severity::Warning => 1,
+                Severity::Review => 2,
+            };
+            self.counts[severity] += 1;
+            for (filter, indices) in [Filter::Problems, Filter::Review, Filter::All]
+                .into_iter()
+                .zip(&mut self.visible)
+            {
+                if filter.includes(issue) {
+                    indices.push(index);
+                }
+            }
+        }
+        self.cache = Some(issues);
+    }
+
+    fn poll(&mut self) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        let result = match pending.receiver.try_recv() {
+            Ok(issues) => Some(issues),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        let pending = self.pending.take().unwrap();
+        if self.cache.is_none()
+            && pending.revision == self.revision
+            && pending.language == i18n::language()
+            && let Some(issues) = result
+        {
+            self.install(issues);
+        }
     }
 }
 
+fn inspect_snapshot(
+    scores: &[&Score],
+    ready: &[usize],
+    failed: Vec<(usize, String)>,
+) -> Vec<Issue> {
+    let mut issues = diagnostics::inspect_pages(scores);
+    for issue in &mut issues {
+        issue.page = ready[issue.page];
+    }
+    for (page, error) in failed {
+        issues.push(Issue {
+            page,
+            staff: None,
+            object: None,
+            measure: None,
+            x: None,
+            severity: Severity::Error,
+            message: i18n::format("Page import failed: {error}", &[("error", error)]),
+            help: i18n::tr("Import the page again or remove it; export requires all pages."),
+        });
+    }
+    issues.sort_by_key(|issue| issue.page);
+    issues
+}
+
 impl App {
+    fn failed_problem_pages(&self) -> Vec<(usize, String)> {
+        (0..self.pages.len())
+            .filter_map(|index| {
+                if let ImportState::Failed(error) = &self.page_at(index).import {
+                    Some((index, error.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn poll_problems(&mut self, context: &egui::Context) {
+        self.problems.poll();
+        if !self.problems.needs_refresh() || self.pending.is_some() {
+            return;
+        }
+        let ready: Vec<_> = (0..self.pages.len())
+            .filter(|&index| self.page_at(index).import.ready())
+            .collect();
+        // Copy notation data only, never source scans or GPU/preview resources.
+        let scores: Vec<_> = ready
+            .iter()
+            .map(|&index| self.page_at(index).score.clone())
+            .collect();
+        let failed = self.failed_problem_pages();
+        let (sender, receiver) = mpsc::channel();
+        self.problems.pending = Some(PendingCheck {
+            revision: self.problems.revision,
+            language: i18n::language(),
+            receiver,
+        });
+        let context = context.clone();
+        std::thread::spawn(move || {
+            let scores: Vec<_> = scores.iter().collect();
+            let issues = inspect_snapshot(&scores, &ready, failed);
+            if sender.send(issues).is_ok() {
+                context.request_repaint();
+            }
+        });
+    }
+
     pub(super) fn refresh_problems(&mut self) {
         if self.problems.cache.is_some() || self.pending.is_some() {
             return;
@@ -56,31 +181,8 @@ impl App {
             .iter()
             .map(|&page| &self.page_at(page).score)
             .collect();
-        let mut issues = diagnostics::inspect_pages(&scores);
-        for issue in &mut issues {
-            issue.page = ready[issue.page];
-        }
-        for page in 0..self.pages.len() {
-            if let ImportState::Failed(error) = &self.page_at(page).import {
-                issues.push(Issue {
-                    page,
-                    staff: None,
-                    object: None,
-                    measure: None,
-                    x: None,
-                    severity: Severity::Error,
-                    message: i18n::format(
-                        "Page import failed: {error}",
-                        &[("error", error.to_string())],
-                    ),
-                    help: i18n::tr(
-                        "Import the page again or remove it; export requires all pages.",
-                    ),
-                });
-            }
-        }
-        issues.sort_by_key(|issue| issue.page);
-        self.problems.cache = Some(issues);
+        let issues = inspect_snapshot(&scores, &ready, self.failed_problem_pages());
+        self.problems.install(issues);
     }
 
     pub(super) fn show_export_problems(&mut self) {
@@ -100,16 +202,12 @@ impl App {
         };
     }
 
-    fn visible_problems(&self) -> Vec<usize> {
-        self.problems
-            .cache
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-            .filter(|(_, issue)| self.problems.filter.includes(issue))
-            .map(|(index, _)| index)
-            .collect()
+    fn visible_problems(&self) -> &[usize] {
+        &self.problems.visible[match self.problems.filter {
+            Filter::Problems => 0,
+            Filter::Review => 1,
+            Filter::All => 2,
+        }]
     }
 
     fn is_current_problem(&self, issue: &Issue) -> bool {
@@ -264,21 +362,10 @@ impl App {
     }
 
     pub(super) fn problem_status(&mut self, context: &egui::Context) {
-        self.refresh_problems();
-        let issues = self.problems.cache.as_deref().unwrap_or_default();
-        let errors = issues
-            .iter()
-            .filter(|issue| issue.severity == Severity::Error)
-            .count();
-        let warnings = issues
-            .iter()
-            .filter(|issue| issue.severity == Severity::Warning)
-            .count();
-        let review = issues
-            .iter()
-            .filter(|issue| issue.severity == Severity::Review)
-            .count();
-        let complete = self.document_ready();
+        self.poll_problems(context);
+        let [errors, warnings, review] = self.problems.counts;
+        let document_ready = self.document_ready();
+        let complete = document_ready && self.problems.cache.is_some();
         egui::TopBottomPanel::bottom("status").show(context, |ui| {
             ui.horizontal(|ui| {
                 let text = if errors + warnings > 0 {
@@ -289,7 +376,7 @@ impl App {
                     else if warnings > 0 { ui.visuals().warn_fg_color } else { ui.visuals().text_color() };
                 if ui.add_enabled(self.pending.is_none(), egui::Button::new(egui::RichText::new(text).color(color))
                     .selected(self.problems.show && self.problems.filter == Filter::Problems))
-                    .on_hover_text(i18n::format("{errors} export errors, {warnings} warnings. Click to open the affected locations and correction tips.{0}", &[("errors", format!("{}", errors)), ("warnings", format!("{}", warnings)), ("0", (if complete { "" } else { i18n::tr(" More pages are still being processed.") }).to_string())])).clicked()
+                    .on_hover_text(i18n::format("{errors} export errors, {warnings} warnings. Click to open the affected locations and correction tips.{0}", &[("errors", format!("{}", errors)), ("warnings", format!("{}", warnings)), ("0", (if document_ready { "" } else { i18n::tr(" More pages are still being processed.") }).to_string())])).clicked()
                 {
                     self.problems.show = !self.problems.show || self.problems.filter != Filter::Problems;
                     self.problems.filter = Filter::Problems;
@@ -315,7 +402,7 @@ impl App {
         if !self.problems.show {
             return;
         }
-        self.refresh_problems();
+        self.poll_problems(context);
         egui::TopBottomPanel::bottom("export_problems").resizable(true)
             .default_height(180.0).min_height(120.0)
             .max_height((context.content_rect().height() * 0.35).max(120.0))
@@ -330,13 +417,13 @@ impl App {
                     });
                 });
                 ui.horizontal_wrapped(|ui| {
-                    let issues = self.problems.cache.as_deref().unwrap_or_default();
-                    let problems = issues.iter().filter(|issue| issue.severity != Severity::Review).count();
-                    let review = issues.len() - problems;
+                    let [errors,warnings,review]=self.problems.counts;
+                    let problems=errors+warnings;
                     ui.selectable_value(&mut self.problems.filter, Filter::Problems, i18n::format("Problems ({problems})", &[("problems", format!("{}", problems))]));
                     ui.selectable_value(&mut self.problems.filter, Filter::Review, i18n::format("Unreviewed ({review})", &[("review", format!("{}", review))]));
                     ui.selectable_value(&mut self.problems.filter, Filter::All, i18n::tr("All"));
                 });
+                let reveal = std::mem::take(&mut self.problems.reveal_row);
                 let visible = self.visible_problems();
                 let current = self.problems.cache.as_ref().and_then(|issues| issues.iter().find(|issue| self.is_current_problem(issue)));
                 let help = current.map(|issue| issue.help).unwrap_or(if self.problems.cursor.is_some() {
@@ -346,12 +433,12 @@ impl App {
                 if !self.document_ready() { ui.weak(i18n::tr("Partial check: more pages are pending; export is available after all analyses finish.")); }
                 ui.separator();
                 if visible.is_empty() {
-                    ui.label(if self.problems.filter == Filter::Review { i18n::tr("No unreviewed symbols.") }
+                    ui.label(if self.problems.cache.is_none() { i18n::tr("Export check pending") }
+                        else if self.problems.filter == Filter::Review { i18n::tr("No unreviewed symbols.") }
                         else if self.document_ready() { i18n::tr("No locations match this filter.") }
                         else { i18n::tr("No locations yet. The check runs after recognition.") });
                 }
                 let mut selected = None;
-                let reveal = std::mem::take(&mut self.problems.reveal_row);
                 // Virtual rows keep long scans and documents responsive.
                 let mut scroll = egui::ScrollArea::vertical().id_salt("export_problem_rows").auto_shrink([false, false]);
                 if reveal && let Some(position) = visible.iter().position(|&index| self.is_current_problem(&self.problems.cache.as_ref().unwrap()[index])) {
@@ -393,6 +480,106 @@ impl App {
 mod tests {
     use super::*;
 
+    fn stale_issue(message: &str) -> Issue {
+        Issue {
+            page: 0,
+            staff: None,
+            object: None,
+            measure: None,
+            x: None,
+            severity: Severity::Error,
+            message: message.into(),
+            help: "",
+        }
+    }
+
+    #[test]
+    fn asynchronous_checks_coalesce_edits_and_reject_obsolete_document_results() {
+        let mut app = app();
+        let context = egui::Context::default();
+        let (sender, receiver) = mpsc::channel();
+        let old = app.problems.revision;
+        app.problems.pending = Some(PendingCheck {
+            revision: old,
+            language: i18n::language(),
+            receiver,
+        });
+        app.problems.reset_document();
+        app.problems.invalidate();
+        for _ in 0..5 {
+            app.poll_problems(&context);
+            assert_eq!(app.problems.pending.as_ref().unwrap().revision, old);
+            assert!(app.problems.cache.is_none());
+        }
+        sender.send(vec![stale_issue("obsolete document")]).unwrap();
+        app.poll_problems(&context);
+        assert!(app.problems.cache.is_none());
+        assert_eq!(
+            app.problems.pending.as_ref().unwrap().revision,
+            app.problems.revision
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.problems.cache.is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            app.poll_problems(&context);
+        }
+        assert!(
+            !app.problems
+                .cache
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|issue| issue.message == "obsolete document")
+        );
+        let actual = format!("{:?}", app.problems.cache);
+        app.problems.invalidate();
+        app.refresh_problems();
+        assert_eq!(format!("{:?}", app.problems.cache), actual);
+        for filter in [Filter::Problems, Filter::Review, Filter::All] {
+            app.problems.filter = filter;
+            let expected: Vec<_> = app
+                .problems
+                .cache
+                .as_ref()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, issue)| filter.includes(issue).then_some(index))
+                .collect();
+            assert_eq!(app.visible_problems(), expected);
+        }
+    }
+
+    #[test]
+    fn diagnostic_worker_disconnects_and_language_changes_do_not_install_stale_findings() {
+        let mut problems = Problems::default();
+        let (sender, receiver) = mpsc::channel();
+        let other = match i18n::language() {
+            i18n::Language::German => i18n::Language::English,
+            _ => i18n::Language::German,
+        };
+        problems.pending = Some(PendingCheck {
+            revision: 0,
+            language: other,
+            receiver,
+        });
+        sender.send(vec![stale_issue("stale language")]).unwrap();
+        problems.poll();
+        assert!(problems.needs_refresh());
+        assert!(problems.cache.is_none());
+        let (sender, receiver) = mpsc::channel();
+        problems.pending = Some(PendingCheck {
+            revision: 0,
+            language: i18n::language(),
+            receiver,
+        });
+        drop(sender);
+        problems.poll();
+        assert!(problems.needs_refresh());
+        assert!(problems.cache.is_none());
+    }
+
     fn app() -> App {
         let mut app = crate::app::tests::demo_app();
         app.page.score = Score {
@@ -430,6 +617,7 @@ mod tests {
         size: Vec2,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
+        app.refresh_problems();
         context.run(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),

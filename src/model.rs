@@ -9,17 +9,25 @@ pub enum Clef {
     Treble,
     Treble8vb,
     Bass,
+    Percussion,
     Unknown,
 }
 
 impl Clef {
-    pub const ALL: [Self; 4] = [Self::Unknown, Self::Treble, Self::Treble8vb, Self::Bass];
+    pub const ALL: [Self; 5] = [
+        Self::Unknown,
+        Self::Treble,
+        Self::Treble8vb,
+        Self::Bass,
+        Self::Percussion,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Treble => crate::i18n::tr("Treble clef"),
             Self::Treble8vb => crate::i18n::tr("Treble clef (octave below)"),
             Self::Bass => crate::i18n::tr("Bass clef"),
+            Self::Percussion => crate::i18n::tr("Percussion clef"),
             Self::Unknown => crate::i18n::tr("Unknown"),
         }
     }
@@ -28,7 +36,8 @@ impl Clef {
         match self {
             Self::Bass => 18,
             Self::Treble8vb => 23,
-            Self::Treble | Self::Unknown => 30,
+            // MusicXML positions unpitched percussion as if using a treble clef.
+            Self::Treble | Self::Percussion | Self::Unknown => 30,
         }
     }
 }
@@ -535,6 +544,8 @@ impl TimeSignature {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StaffHeader {
     pub clef: Clef,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clef_changes: Vec<ClefChange>,
     pub time_signature: Option<TimeSignature>,
     pub clef_bounds: Option<SymbolBounds>,
     pub time_bounds: Option<SymbolBounds>,
@@ -543,6 +554,30 @@ pub struct StaffHeader {
     #[serde(default)]
     pub key_bounds: Vec<SymbolBounds>,
     pub confirmed: bool,
+}
+
+/// A staff-local clef, effective from its source x coordinate, including courtesy clefs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClefChange {
+    pub x: f32,
+    pub clef: Clef,
+    #[serde(default)]
+    pub bounds: Option<SymbolBounds>,
+    pub confirmed: bool,
+}
+
+impl StaffHeader {
+    pub fn symbol_bounds(&self) -> impl Iterator<Item = &SymbolBounds> {
+        self.clef_bounds
+            .iter()
+            .chain(self.time_bounds.iter())
+            .chain(self.key_bounds.iter())
+            .chain(
+                self.clef_changes
+                    .iter()
+                    .filter_map(|change| change.bounds.as_ref()),
+            )
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -555,6 +590,22 @@ pub struct Staff {
 }
 
 impl Staff {
+    pub fn clef_at(&self, x: f32) -> Clef {
+        self.header
+            .clef_changes
+            .iter()
+            .filter(|change| change.x <= x)
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .map_or(self.header.clef, |change| change.clef)
+    }
+
+    pub fn pitch_at_x(&self, x: f32, y: f32) -> i32 {
+        self.pitch_at_with_clef(y, self.clef_at(x))
+    }
+
+    pub fn y_at_pitch_x(&self, x: f32, pitch: i32) -> f32 {
+        self.lines[4] - (pitch - self.clef_at(x).bottom_pitch()) as f32 * self.spacing() / 2.0
+    }
     pub fn spacing(&self) -> f32 {
         (self.lines[4] - self.lines[0]) / 4.0
     }
@@ -1045,6 +1096,11 @@ impl Score {
                     key = Some(changes[change_index].key_signature);
                     change_index += 1;
                 }
+                if staff.clef_at(note.x) == Clef::Percussion {
+                    active.clear();
+                    note.accidental = 0;
+                    continue;
+                }
                 if note.accidental_explicit {
                     active.insert(note.pitch, note.accidental);
                 } else {
@@ -1069,8 +1125,10 @@ impl Score {
         let Some(staff) = self.staves.get_mut(staff_index) else {
             return;
         };
-        let clef_changed = staff.header.clef != header.clef;
+        let clef_changed =
+            staff.header.clef != header.clef || staff.header.clef_changes != header.clef_changes;
         let key_changed = staff.header.key_signature != header.key_signature;
+        let previous_staff = staff.clone();
         staff.header = header;
         if clef_changed || key_changed {
             for note in self
@@ -1080,9 +1138,12 @@ impl Score {
             {
                 let previous = (note.pitch, note.accidental);
                 if clef_changed {
-                    note.pitch = staff.pitch_at(note.y).clamp(0, 69);
+                    note.pitch = staff.pitch_at_x(note.x, note.y).clamp(0, 69);
                 }
                 if previous != (note.pitch, note.accidental) {
+                    note.confirmed = false;
+                }
+                if previous_staff.clef_at(note.x) != staff.clef_at(note.x) {
                     note.confirmed = false;
                 }
             }
@@ -1100,7 +1161,7 @@ impl Score {
                         .abs()
                         .total_cmp(&(second.lines[2] - y).abs())
                 })?;
-        let pitch = staff.pitch_at(y).clamp(0, 69);
+        let pitch = staff.pitch_at_x(x, y).clamp(0, 69);
         self.notes.push(Note {
             x,
             y,
@@ -1321,6 +1382,13 @@ impl Score {
                     .key_signature
                     .is_some_and(|key| !(-7..=7).contains(&key.fifths))
                 || staff.header.key_bounds.iter().any(|bounds| !bounds.valid())
+                || staff.header.clef_changes.iter().any(|change| {
+                    !change.x.is_finite()
+                        || change.x < staff.left
+                        || change.x > staff.right
+                        || change.clef == Clef::Unknown
+                        || change.bounds.as_ref().is_some_and(|bounds| !bounds.valid())
+                })
             {
                 return Err(crate::i18n::tr("Invalid staff in project.").into());
             }
@@ -1443,6 +1511,67 @@ impl ProjectDocument {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inline_clef_changes_recalculate_only_their_ranges_and_preserve_legacy_projects() {
+        use super::*;
+        let mut score: Score = serde_json::from_str(
+            r#"{"staves":[{"lines":[20,30,40,50,60],"left":10,"right":400}],"notes":[]}"#,
+        )
+        .unwrap();
+        for x in [50.0, 150.0, 250.0] {
+            score.add_note(x, 60.0);
+        }
+        let change = |x, clef| ClefChange {
+            x,
+            clef,
+            bounds: None,
+            confirmed: true,
+        };
+        let mut header = StaffHeader {
+            clef: Clef::Percussion,
+            clef_changes: vec![change(200.0, Clef::Treble), change(100.0, Clef::Bass)],
+            key_signature: Some(KeySignature { fifths: -4 }),
+            ..Default::default()
+        };
+        score.set_staff_header(0, header.clone());
+        assert_eq!(
+            score.notes.iter().map(|n| n.pitch).collect::<Vec<_>>(),
+            [30, 18, 30]
+        );
+        assert_eq!(
+            score.notes.iter().map(|n| n.accidental).collect::<Vec<_>>(),
+            [0, 0, -1]
+        );
+        assert!(score.notes.iter().all(|n| n.y == 60.0));
+        header.clef = Clef::Bass;
+        score.set_staff_header(0, header.clone());
+        assert_eq!(
+            score.notes.iter().map(|n| n.pitch).collect::<Vec<_>>(),
+            [18, 18, 30]
+        );
+        let stored = serde_json::to_value(&score).unwrap();
+        let restored: Score = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(restored.staves[0].clef_at(100.0), Clef::Bass);
+        assert_eq!(restored.staves[0].clef_at(200.0), Clef::Treble);
+        assert!(restored.validate().is_ok());
+        let mut legacy = stored;
+        legacy["staves"][0]["header"]
+            .as_object_mut()
+            .unwrap()
+            .remove("clef_changes");
+        let legacy: Score = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.staves[0].header.clef_changes.is_empty());
+        for (x, clef) in [
+            (0.0, Clef::Treble),
+            (401.0, Clef::Bass),
+            (f32::NAN, Clef::Bass),
+            (100.0, Clef::Unknown),
+        ] {
+            let mut broken = restored.clone();
+            broken.staves[0].header.clef_changes[0] = change(x, clef);
+            assert!(broken.validate().is_err());
+        }
+    }
     #[test]
     fn voices_and_rest_tuplets_accept_legacy_and_roundtrip() {
         let mut score: Score = serde_json::from_str(r#"{"staves":[{"lines":[20,30,40,50,60],"left":10,"right":200}],"notes":[{"x":50,"y":55,"staff":0,"pitch":31,"accidental":0,"duration":"Quarter","articulation":"None","confirmed":true}]}"#).unwrap();
