@@ -216,7 +216,9 @@ def archive_package(stage, output, target):
 
 
 def source_package(root, output, tag):
-    version = project_package(metadata(root))["version"]
+    package = project_package(metadata(root))
+    version = package["version"]
+    toolchain = f"Rust {package['rust_version']}+" if package.get("rust_version") else "Rust"
     check_tag(version, tag)
     if command(["git", "status", "--porcelain"], root):
         raise ValueError("Tagged source packages require a clean checkout")
@@ -238,7 +240,7 @@ def source_package(root, output, tag):
         config_path.write_text(existing + "\n" + config + "\n", encoding="utf-8")
         (stage / "BUILD-SOURCE.txt").write_text(
             "This archive includes the tagged source and the locked Cargo dependencies.\n"
-            "With Rust 1.92+ and the platform's native build tools/libraries installed:\n"
+            f"With {toolchain} and the platform's native build tools/libraries installed:\n"
             "  cargo build --release --locked --offline\n"
             "Dependency notices are in vendor/ and assets/dependency-licenses/.\n",
             encoding="utf-8",

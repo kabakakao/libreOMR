@@ -216,6 +216,7 @@ class PackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             parent = Path(temporary)
             root, data = self.fixture(parent)
+            data["packages"][0]["rust_version"] = "1.94"
             (root / ".gitignore").write_text("/local/\n/target/\n/dist/\n")
             subprocess.run(["git", "init", "--quiet", str(root)], check=True)
             subprocess.run(["git", "add", "."], cwd=root, check=True)
@@ -238,6 +239,8 @@ class PackagingTests(unittest.TestCase):
                 config = bundle.extractfile(prefix + ".cargo/config.toml").read().decode()
                 self.assertIn('directory = "vendor"', config)
                 self.assertNotIn(str(parent), config)
+                instructions = bundle.extractfile(prefix + "BUILD-SOURCE.txt").read().decode()
+                self.assertIn("Rust 1.94+", instructions)
                 self.assertIn(prefix + "vendor/dependency-1.0.0/LICENSE", names)
                 self.assertFalse(any("/local/" in name or "/target/" in name or "/.git/" in name for name in names))
 
